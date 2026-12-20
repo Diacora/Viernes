@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 import webbrowser
 from collections.abc import Callable
@@ -12,18 +13,24 @@ import mss
 import mss.tools
 
 from src.adapters.openjarvis_runner import ToolCall
+from src.memory.store import MemoryStore
 
 ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
 DEFAULT_SHELL_TIMEOUT_SECONDS = 15
 MAX_SHELL_OUTPUT_CHARS = 8000
 
 UrlOpener = Callable[[str], bool]
+BrowserLauncher = Callable[[list[str]], Any]
 ScreenshotCapturer = Callable[[Path], dict[str, int]]
 CommandRunner = Callable[[str, Path, int], subprocess.CompletedProcess[str]]
 
 
 def _default_url_opener(url: str) -> bool:
     return bool(webbrowser.open(url, new=2))
+
+
+def _default_browser_launcher(argv: list[str]) -> subprocess.Popen[Any]:
+    return subprocess.Popen(argv, shell=False)
 
 
 def _default_screenshot_capturer(target_path: Path) -> dict[str, int]:
@@ -61,6 +68,19 @@ def _truncate_output(text: str | None, limit: int = MAX_SHELL_OUTPUT_CHARS) -> t
     return f"{text[:limit]}\n...[truncated]", True
 
 
+def _validate_browser_profile(profile: str | None) -> str | None:
+    if profile is None:
+        return None
+    cleaned = profile.strip()
+    if not cleaned:
+        return None
+    if any(ch in cleaned for ch in ("\x00", "\r", "\n")):
+        raise ValueError("Invalid browser profile: contains control characters.")
+    if cleaned.startswith("-"):
+        raise ValueError("Invalid browser profile: must not start with '-'.")
+    return cleaned
+
+
 class LocalDesktopEngine:
     """Real desktop tool engine implementing the OpenJarvisEngine protocol.
 
@@ -77,10 +97,23 @@ class LocalDesktopEngine:
         screenshot_capturer: ScreenshotCapturer | None = None,
         command_runner: CommandRunner | None = None,
         shell_timeout_seconds: int = DEFAULT_SHELL_TIMEOUT_SECONDS,
+        memory_store: MemoryStore | None = None,
+        browser_executable: str | Path | None = None,
+        browser_profile: str | None = None,
+        browser_launcher: BrowserLauncher | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         if shell_timeout_seconds <= 0:
             raise ValueError("shell_timeout_seconds must be positive.")
+        self._has_custom_url_opener = url_opener is not None
         self._url_opener = url_opener if url_opener is not None else _default_url_opener
+        self._browser_launcher = (
+            browser_launcher if browser_launcher is not None else _default_browser_launcher
+        )
+        self._explicit_browser_executable = (
+            str(browser_executable).strip() if browser_executable is not None else None
+        )
+        self._explicit_browser_profile = _validate_browser_profile(browser_profile)
         self._screenshot_capturer = (
             screenshot_capturer if screenshot_capturer is not None else _default_screenshot_capturer
         )
@@ -88,6 +121,38 @@ class LocalDesktopEngine:
             command_runner if command_runner is not None else _default_command_runner
         )
         self.shell_timeout_seconds = shell_timeout_seconds
+        self.memory_store = memory_store
+        self._clock = clock if clock is not None else (lambda: datetime.now(timezone.utc))
+
+    def _require_memory_store(self) -> MemoryStore:
+        if self.memory_store is None:
+            raise ValueError("MemoryStore is not configured on LocalDesktopEngine.")
+        return self.memory_store
+
+    def _resolve_browser_target(self) -> tuple[Path | None, str | None]:
+        raw_exe: str | None
+        raw_profile: str | None
+
+        if self._explicit_browser_executable is not None:
+            raw_exe = self._explicit_browser_executable
+            raw_profile = self._explicit_browser_profile
+        elif not self._has_custom_url_opener:
+            raw_exe = os.getenv("BROWSER_PATH", "").strip() or None
+            raw_profile = (
+                self._explicit_browser_profile
+                if self._explicit_browser_profile is not None
+                else _validate_browser_profile(os.getenv("BROWSER_PROFILE"))
+            )
+        else:
+            return None, None
+
+        if not raw_exe:
+            return None, None
+
+        exe_path = Path(raw_exe)
+        if not exe_path.is_file():
+            raise ValueError(f"Configured browser executable does not exist: {exe_path}")
+        return exe_path, raw_profile
 
     def execute(self, tool_call: ToolCall, sandbox_dir: Path) -> dict[str, Any]:
         resolved_sandbox = sandbox_dir.resolve()
@@ -111,6 +176,51 @@ class LocalDesktopEngine:
                 raise ValueError("shell_exec requires a string 'command' argument.")
             return self.shell_exec(raw_command, resolved_sandbox)
 
+        if tool_call.name == "memory_save":
+            raw_content = tool_call.args.get("content")
+            raw_category = tool_call.args.get("category", "general")
+            if not isinstance(raw_content, str):
+                raise ValueError("memory_save requires a string 'content' argument.")
+            if raw_category is not None and not isinstance(raw_category, str):
+                raise ValueError("memory_save 'category' must be a string.")
+            return self.memory_save(raw_content, category=raw_category or "general")
+
+        if tool_call.name == "memory_search":
+            raw_query = tool_call.args.get("query")
+            raw_limit = tool_call.args.get("limit", 10)
+            if raw_query is not None and not isinstance(raw_query, str):
+                raise ValueError("memory_search 'query' must be a string or null.")
+            if isinstance(raw_limit, bool) or not isinstance(raw_limit, int):
+                raise ValueError("memory_search 'limit' must be an integer.")
+            return self.memory_search(query=raw_query, limit=raw_limit)
+
+        if tool_call.name == "reminder_create":
+            raw_title = tool_call.args.get("title")
+            raw_due = tool_call.args.get("due_at_utc")
+            raw_recurrence = tool_call.args.get("recurrence")
+            if not isinstance(raw_title, str):
+                raise ValueError("reminder_create requires a string 'title' argument.")
+            if not isinstance(raw_due, str):
+                raise ValueError("reminder_create requires an ISO-8601 string 'due_at_utc'.")
+            if raw_recurrence is not None and not isinstance(raw_recurrence, str):
+                raise ValueError("reminder_create 'recurrence' must be 'yearly' or null.")
+            return self.reminder_create(raw_title, raw_due, recurrence=raw_recurrence)
+
+        if tool_call.name == "reminder_list":
+            raw_only_due = tool_call.args.get("only_due", False)
+            raw_limit = tool_call.args.get("limit", 20)
+            if not isinstance(raw_only_due, bool):
+                raise ValueError("reminder_list 'only_due' must be a boolean.")
+            if isinstance(raw_limit, bool) or not isinstance(raw_limit, int):
+                raise ValueError("reminder_list 'limit' must be an integer.")
+            return self.reminder_list(only_due=raw_only_due, limit=raw_limit)
+
+        if tool_call.name == "reminder_done":
+            raw_id = tool_call.args.get("reminder_id")
+            if isinstance(raw_id, bool) or not isinstance(raw_id, int):
+                raise ValueError("reminder_done requires an integer 'reminder_id'.")
+            return self.reminder_done(raw_id)
+
         raise ValueError(f"Unsupported tool for LocalDesktopEngine: {tool_call.name}")
 
     def browser_open_url(self, url: str) -> dict[str, Any]:
@@ -126,6 +236,25 @@ class LocalDesktopEngine:
             )
         if not parsed.netloc:
             raise ValueError("URL must include a valid host (netloc).")
+
+        exe_path, profile = self._resolve_browser_target()
+        if exe_path is not None:
+            argv = [str(exe_path)]
+            if profile is not None:
+                if "firefox" in exe_path.stem.lower():
+                    argv.extend(["-P", profile])
+                else:
+                    argv.append(f"--profile-directory={profile}")
+            argv.append(normalized)
+            self._browser_launcher(argv)
+            return {
+                "engine": self.engine_name,
+                "tool": "browser_open_url",
+                "url": normalized,
+                "opened": True,
+                "browser": exe_path.name,
+                "profile": profile,
+            }
 
         opened = bool(self._url_opener(normalized))
         return {
@@ -212,4 +341,61 @@ class LocalDesktopEngine:
             "stderr": stderr_text,
             "timed_out": False,
             "truncated": out_trunc or err_trunc,
+        }
+
+    def memory_save(self, content: str, category: str = "general") -> dict[str, Any]:
+        store = self._require_memory_store()
+        record = store.remember(content, category=category)
+        return {
+            "engine": self.engine_name,
+            "tool": "memory_save",
+            "memory": record,
+        }
+
+    def memory_search(self, query: str | None = None, limit: int = 10) -> dict[str, Any]:
+        store = self._require_memory_store()
+        items = store.recall(query=query, limit=limit)
+        return {
+            "engine": self.engine_name,
+            "tool": "memory_search",
+            "memories": items,
+            "count": len(items),
+        }
+
+    def reminder_create(
+        self,
+        title: str,
+        due_at_utc: str,
+        recurrence: str | None = None,
+    ) -> dict[str, Any]:
+        store = self._require_memory_store()
+        record = store.add_reminder(title=title, due_at_utc=due_at_utc, recurrence=recurrence)
+        return {
+            "engine": self.engine_name,
+            "tool": "reminder_create",
+            "reminder": record,
+        }
+
+    def reminder_list(self, only_due: bool = False, limit: int = 20) -> dict[str, Any]:
+        store = self._require_memory_store()
+        if only_due:
+            items = store.list_due_reminders(now_utc=self._clock())[:limit]
+        else:
+            items = store.list_reminders(status="pending", limit=limit)
+        return {
+            "engine": self.engine_name,
+            "tool": "reminder_list",
+            "reminders": items,
+            "count": len(items),
+            "only_due": only_due,
+        }
+
+    def reminder_done(self, reminder_id: int) -> dict[str, Any]:
+        store = self._require_memory_store()
+        marked = store.mark_reminder_done(reminder_id)
+        return {
+            "engine": self.engine_name,
+            "tool": "reminder_done",
+            "reminder_id": reminder_id,
+            "marked_done": marked,
         }

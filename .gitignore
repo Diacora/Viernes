@@ -4,6 +4,7 @@ __pycache__/
 .pytest_cache/
 logs/
 .sandbox/
+data/
 .env
 .vscode/
 .idea/
