@@ -9,3 +9,8 @@ data/
 .vscode/
 .idea/
 audit.jsonl
+
+# Google OAuth & local secrets
+secrets/
+client_secret*.json
+token*.json
