@@ -6,6 +6,8 @@ logs/
 .sandbox/
 data/
 .env
+.env.*
+!.env.example
 .vscode/
 .idea/
 audit.jsonl
@@ -13,4 +15,5 @@ audit.jsonl
 # Google OAuth & local secrets
 secrets/
 client_secret*.json
+credentials*.json
 token*.json

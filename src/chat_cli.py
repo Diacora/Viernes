@@ -2,12 +2,20 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
 
+from src.adapters.composite_engine import LOCAL_DESKTOP_TOOLS, CompositeEngine
+from src.adapters.google_workspace_engine import (
+    DEFAULT_CREDENTIALS_PATH,
+    DEFAULT_TOKEN_PATH,
+    GoogleWorkspaceEngine,
+)
 from src.adapters.local_engine import LocalDesktopEngine
 from src.adapters.openjarvis_runner import (
+    OpenJarvisEngine,
     ToolCall,
     ViernesRunner,
     load_openjarvis_config,
@@ -58,6 +66,31 @@ def format_approval_banner(tool_call: ToolCall, request: ApprovalRequest) -> str
     ]
     if tool_call.name == "shell_exec" and "command" in tool_call.args:
         lines.append(f"  Comando     : {tool_call.args['command']}")
+    elif tool_call.name == "gmail_send":
+        lines.append(f"  Para (to)   : {tool_call.args.get('to', '')}")
+        lines.append(f"  Asunto      : {tool_call.args.get('subject', '')}")
+        lines.append("  Cuerpo      :")
+        lines.append(str(tool_call.args.get("body", "")))
+    elif tool_call.name == "gmail_delete":
+        lines.append(f"  message_id  : {tool_call.args.get('message_id', '')}")
+        lines.append("  Efecto      : moverá el mensaje a la papelera (NO borrado permanente)")
+    elif tool_call.name == "calendar_write":
+        lines.append(f"  Título      : {tool_call.args.get('summary', '')}")
+        lines.append(f"  Inicio      : {tool_call.args.get('start_iso', '')}")
+        lines.append(f"  Fin         : {tool_call.args.get('end_iso', '')}")
+        attendees = tool_call.args.get("attendees")
+        lines.append(
+            f"  Invitados   : {', '.join(attendees) if isinstance(attendees, list) and attendees else '(ninguno)'}"
+        )
+        lines.append(f"  Descripción : {tool_call.args.get('description', '')}")
+    elif tool_call.name == "browser_open_url":
+        lines.append("  Motivo      : elevada a alto impacto tras leer datos externos (anti-exfiltración)")
+        lines.append(f"  URL         : {tool_call.args.get('url', '')}")
+    elif tool_call.name == "memory_save":
+        lines.append("  Motivo      : elevada a alto impacto tras leer datos externos (anti-envenenamiento)")
+        lines.append(f"  Categoría   : {tool_call.args.get('category', 'general')}")
+        lines.append(f"  Contenido   : {tool_call.args.get('content', '')}")
+
     lines.extend(
         [
             "  Argumentos crudos:",
@@ -79,6 +112,22 @@ def format_startup_reminders(reminders: list[dict[str, Any]]) -> str:
         lines.append(f"  - #{rem['id']}: {rem['title']} (vence UTC: {rem['due_at_utc']}){rec_tag}")
     lines.append("  Usa '/done <id>' para completarlo o '/del <id>' para eliminarlo.")
     return "\n".join(lines)
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "si", "sí", "on"}
+
+
+def _resolve_project_path(raw_value: str | None, default_path: Path) -> Path:
+    if raw_value is None or not raw_value.strip():
+        return default_path
+    candidate = Path(raw_value.strip())
+    if candidate.is_absolute():
+        return candidate
+    return (default_path.parent.parent / candidate).resolve()
 
 
 def _parse_positive_int(raw_value: str) -> int | None:
@@ -121,6 +170,16 @@ def run_chat_cli() -> None:
 
     browser_path = os.getenv("BROWSER_PATH", "").strip() or None
     browser_profile = os.getenv("BROWSER_PROFILE", "").strip() or None
+    workspace_enabled = _env_flag("WORKSPACE_ENABLED", default=False)
+    workspace_read_only = _env_flag("WORKSPACE_READ_ONLY", default=True)
+    google_creds_path = _resolve_project_path(
+        os.getenv("GOOGLE_CREDENTIALS_PATH"),
+        DEFAULT_CREDENTIALS_PATH,
+    )
+    google_token_path = _resolve_project_path(
+        os.getenv("GOOGLE_TOKEN_PATH"),
+        DEFAULT_TOKEN_PATH,
+    )
 
     memory_store = MemoryStore()
     audit_logger = AuditLogger()
@@ -130,6 +189,37 @@ def run_chat_cli() -> None:
         browser_executable=browser_path,
         browser_profile=browser_profile,
     )
+
+    active_engine: OpenJarvisEngine = local_engine
+    include_workspace_tools = False
+    workspace_status = "desactivado (WORKSPACE_ENABLED=false)"
+
+    if workspace_enabled:
+        if google_creds_path.is_file():
+            workspace_engine = GoogleWorkspaceEngine(
+                credentials_path=google_creds_path,
+                token_path=google_token_path,
+                read_only=workspace_read_only,
+            )
+            active_engine = CompositeEngine.from_registrations(
+                [
+                    (LOCAL_DESKTOP_TOOLS, local_engine),
+                    (GoogleWorkspaceEngine.SUPPORTED_TOOLS, workspace_engine),
+                ]
+            )
+            include_workspace_tools = True
+            mode_label = "solo lectura" if workspace_read_only else "lectura/escritura con OTP"
+            workspace_status = f"activo ({mode_label}; credenciales: {google_creds_path.name})"
+        else:
+            workspace_status = (
+                f"degradado a solo local (no se encontró {google_creds_path}; "
+                "descarga tu client_secret_*.json en secrets/)"
+            )
+            print(
+                f"Aviso: WORKSPACE_ENABLED=true pero no existe '{google_creds_path}'. "
+                "Continuando únicamente con herramientas locales."
+            )
+
     allowed_channels = ", ".join(ch.value for ch in policies.approval.channels_allowed)
 
     def out_of_band_notifier(request: ApprovalRequest, plain_code: str) -> None:
@@ -177,7 +267,7 @@ def run_chat_cli() -> None:
         verifier=verifier,
         audit_logger=audit_logger,
         config=oj_config,
-        engine=local_engine,
+        engine=active_engine,
         challenge_notifier=out_of_band_notifier,
     )
     agent = ViernesAgent(
@@ -185,6 +275,7 @@ def run_chat_cli() -> None:
         runner=runner,
         approval_callback=interactive_approval_callback,
         memory_store=memory_store,
+        include_workspace_tools=include_workspace_tools,
     )
 
     browser_label = (
@@ -192,11 +283,12 @@ def run_chat_cli() -> None:
         if browser_path
         else "predeterminado del sistema"
     )
-    print(f"=== {identity.name} ({identity.locale}) — Chat Local Sprint 4 ===")
+    print(f"=== {identity.name} ({identity.locale}) — Chat Local Sprint 5A ===")
     print(f"Alias          : {', '.join(identity.aliases)}")
     print(f"Modelo normal  : {agent.model}")
     print(f"Modelo /deep   : {agent.deep_model}")
     print(f"Navegador      : {browser_label}")
+    print(f"Workspace      : {workspace_status}")
     print(f"Memoria SQLite : {memory_store.db_path}")
     print(f"Sandbox dir    : {runner.sandbox_dir}")
     print(

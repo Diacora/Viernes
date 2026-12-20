@@ -1,6 +1,8 @@
-# Viernes (Sprints 1–4)
+# Viernes (Sprints 1–5A)
 
-Asistente personal local-first en Python con arquitectura modular, cerebro conversacional Gemini (`google-genai`), memoria persistente local en SQLite, motor aislado mediante adaptadores y compuerta de aprobación **human-in-the-loop**.
+Asistente personal local-first en Python con arquitectura modular, cerebro conversacional Gemini (`google-genai`), memoria persistente local en SQLite, integración opcional de Google Workspace (Gmail + Calendar) bajo modelo **BYO (*Bring Your Own Credentials*)** y compuerta de aprobación **human-in-the-loop**.
+
+Política de privacidad para consentimiento OAuth: [PRIVACY.md](PRIVACY.md).
 
 ## Alcance actual
 
@@ -21,11 +23,17 @@ Incluido:
   - CLI conversacional (`src/chat_cli.py`) que muestra el nombre exacto de la herramienta y los argumentos/comando crudos completos antes de solicitar el OTP.
   - Pruebas offline determinísticas (`tests/test_local_engine.py`, `tests/test_gemini_agent.py`).
 - **Sprint 4**:
-  - Memoria persistente local en SQLite (`src/memory/store.py`, `MemoryStore` en `data/viernes_memory.db`, solo `sqlite3` estándar, `data/` ignorado en `.gitignore`) con recuerdos, recordatorios únicos o anuales (`recurrence="yearly"`), reprogramación transaccional atómica al marcar `done`, cálculo de "hoy" en zona horaria local convertido a UTC (fechas `YYYY-MM-DD` interpretadas a las `00:00` en hora local) y guardia anti-secretos/OTP.
-  - 5 herramientas de bajo impacto integradas en `LocalDesktopEngine` y `ViernesAgent` pasando por `ViernesRunner`: `memory_save`, `memory_search`, `reminder_create`, `reminder_list` y `reminder_done`.
+  - Memoria persistente local en SQLite (`src/memory/store.py`, `MemoryStore` en `data/viernes_memory.db`, solo `sqlite3` estándar, `data/` ignorado en `.gitignore`) con recuerdos, recordatorios únicos o anuales (`recurrence="yearly"`), edición (`update_reminder`), borrado físico (`delete_reminder`), reprogramación transaccional atómica al marcar `done`, cálculo de "hoy" en zona horaria local convertido a UTC y guardia anti-secretos/OTP.
+  - 7 herramientas de bajo impacto integradas en `LocalDesktopEngine` y `ViernesAgent` pasando por `ViernesRunner`: `memory_save`, `memory_search`, `reminder_create` (exige hora salvo `all_day=true`), `reminder_update`, `reminder_delete`, `reminder_list` y `reminder_done`.
   - Inyección delimitada en `<stored_context_data>...</stored_context_data>` con hora local + UTC, recuerdos relevantes y recordatorios vencidos/de hoy como datos no ejecutables.
-  - Soporte opcional de navegador y perfil dedicado (`BROWSER_PATH`, `BROWSER_PROFILE`) en `browser_open_url` vía `subprocess.Popen(..., shell=False)`, aviso de recordatorios al iniciar `chat_cli.py` y comandos `/done <id>` y `/forget <id>`.
+  - Soporte opcional de navegador y perfil dedicado (`BROWSER_PATH`, `BROWSER_PROFILE`) en `browser_open_url` vía `subprocess.Popen(..., shell=False)`, aviso de recordatorios al iniciar `chat_cli.py` y comandos `/done <id>`, `/del <id>` y `/forget <id>`.
   - Pruebas offline determinísticas (`tests/test_memory_store.py`).
+- **Sprint 5A**:
+  - Adaptador aislado `GoogleWorkspaceEngine` (`src/adapters/google_workspace_engine.py`) y enrutador `CompositeEngine` (`src/adapters/composite_engine.py`) sin modificar `ViernesRunner` ni inflar `local_engine.py`.
+  - 6 herramientas de Google Workspace: lectura de bajo impacto (`gmail_search`, `gmail_read`, `calendar_list_events`) y escritura/papelera de alto impacto (`gmail_send`, `gmail_delete` usando `users.messages.trash` — nunca borrado permanente — y `calendar_write`), todas sujetas a `WORKSPACE_READ_ONLY` como defensa en profundidad.
+  - Defensa anti-prompt-injection: datos externos envueltos en `<external_untrusted_data nonce="...">...</external_untrusted_data>` con escape insensible a mayúsculas, y *taint tracking* persistente por sesión (hasta `/reset`) que eleva `memory_save` y `browser_open_url` a alto impacto (OTP obligatorio) tras leer datos externos.
+  - Degradación limpia en `chat_cli.py` cuando `WORKSPACE_ENABLED=false` o falta el archivo OAuth, y banner crudo completo para `gmail_send`, `gmail_delete`, `calendar_write`, `browser_open_url` y `memory_save`.
+  - Política de privacidad en [PRIVACY.md](PRIVACY.md) y pruebas offline en `tests/test_google_workspace.py`.
 
 Fuera de alcance por ahora:
 - Telefonía real (Twilio / SIP).
@@ -34,7 +42,8 @@ Fuera de alcance por ahora:
 ## Estructura
 
 ```text
-.env.example             # Plantilla de GEMINI_API_KEY, GEMINI_MODEL y GEMINI_DEEP_MODEL
+.env.example             # Plantilla de variables (.env, Gemini, navegador y Workspace)
+PRIVACY.md               # Política de privacidad (BYO / pantalla OAuth Google Cloud)
 config/
   identity.yaml          # Nombre, alias y locale (fuente única de identidad)
   policies.yaml          # Políticas de TTL, intentos, canales y confianza STT
@@ -44,10 +53,12 @@ docs/
 src/
   config_loader.py       # Carga y validación YAML con Pydantic v2
   adapters/
-    openjarvis_runner.py # ViernesRunner, motor sandbox y hook OpenJarvis aislado
-    local_engine.py      # LocalDesktopEngine (navegador, captura mss, shell_exec)
+    openjarvis_runner.py     # ViernesRunner, motor sandbox y hook OpenJarvis aislado
+    local_engine.py          # LocalDesktopEngine (navegador, captura mss, shell_exec, memoria)
+    google_workspace_engine.py # GoogleWorkspaceEngine (OAuth Desktop, Gmail + Calendar)
+    composite_engine.py      # CompositeEngine (enrutador local + Workspace)
   brain/
-    gemini_agent.py      # ViernesAgent (google-genai Interactions API + /deep)
+    gemini_agent.py      # ViernesAgent (google-genai Interactions API, /deep, taint tracking)
   gate/
     models.py            # Estados, canales, solicitud, reto y decisión
     verifier.py          # ApprovalVerifier (SHA-256, TTL, intentos, fallback)
@@ -57,13 +68,14 @@ src/
     audit_log.py         # Auditoría JSONL append-only
   main.py                # CLI interactiva de la compuerta (Sprint 1)
   runner_demo.py         # Demo end-to-end del runner + auditoría (Sprint 2)
-  chat_cli.py            # CLI conversacional con Gemini + memoria + PC (Sprints 3-4)
+  chat_cli.py            # CLI conversacional con Gemini + memoria + PC + Workspace
 tests/
-  test_verifier.py       # Pruebas pytest de la compuerta de aprobación
-  test_runner_gate.py    # Pruebas pytest del runner y bloqueo de alto impacto
-  test_local_engine.py   # Pruebas offline de LocalDesktopEngine
-  test_gemini_agent.py   # Pruebas offline de ViernesAgent, /deep y seguridad OTP
-  test_memory_store.py   # Pruebas offline de SQLite, zona horaria, perfil y memoria
+  test_verifier.py          # Pruebas pytest de la compuerta de aprobación
+  test_runner_gate.py       # Pruebas pytest del runner y bloqueo de alto impacto
+  test_local_engine.py      # Pruebas offline de LocalDesktopEngine
+  test_gemini_agent.py      # Pruebas offline de ViernesAgent, /deep y seguridad OTP
+  test_memory_store.py      # Pruebas offline de SQLite, zona horaria, perfil y memoria
+  test_google_workspace.py  # Pruebas offline de Gmail, Calendar, OAuth, Composite y taint
 pyproject.toml           # Configuración mínima de pytest (pythonpath = ["."])
 ```
 
@@ -74,10 +86,41 @@ Python 3.11+.
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install pydantic PyYAML pytest google-genai python-dotenv mss
+pip install pydantic PyYAML pytest google-genai python-dotenv mss google-api-python-client google-auth-oauthlib google-auth-httplib2
 Copy-Item .env.example .env
 # Edita .env y coloca tu GEMINI_API_KEY real (.env está ignorado en .gitignore)
 ```
+
+## Configuración opcional de Google Workspace (Sprint 5A — modelo BYO)
+
+Cada usuario debe crear su **propio proyecto en Google Cloud** (nunca compartas ni subas credenciales OAuth al repositorio):
+
+1. En Google Cloud Console, habilita **Gmail API** y **Google Calendar API**.
+2. Configura la pantalla de consentimiento OAuth (puedes enlazar [PRIVACY.md](PRIVACY.md)) y agrégate como usuario de prueba (*Test user*) si permaneces en modo *Testing*.
+3. Crea una credencial de tipo **Desktop app** y descarga el archivo JSON. Google Cloud normalmente lo descarga con un nombre similar a `client_secret_<id>.apps.googleusercontent.com.json`.
+4. Guárdalo dentro de `secrets/` (con su nombre original `secrets/client_secret_...json` o renombrado a `secrets/credentials.json`) y configura tu `.env`:
+   ```dotenv
+   WORKSPACE_ENABLED=true
+   WORKSPACE_READ_ONLY=true
+   GOOGLE_CREDENTIALS_PATH=secrets/client_secret_tu_archivo.json
+   GOOGLE_TOKEN_PATH=secrets/token.json
+   ```
+5. **Scopes mínimos**:
+   - Solo lectura (`WORKSPACE_READ_ONLY=true`): `gmail.readonly`, `calendar.readonly`.
+   - Lectura y escritura (`WORKSPACE_READ_ONLY=false`): `gmail.modify` (lectura y papelera `trash`, sin borrado permanente), `gmail.send`, `calendar.events`.
+6. **Cambio de solo lectura a escritura**: al cambiar `WORKSPACE_READ_ONLY=false`, la siguiente invocación detectará que `token.json` no posee los scopes de escritura y abrirá automáticamente el flujo de re-consentimiento (`access_type="offline"`, `prompt="consent"`).
+7. **Aviso de modo Testing**: las apps en estado *Testing* en Google Cloud expiran su `refresh_token` aproximadamente cada **7 días**. Si expira, elimina `secrets/token.json` o deja que el asistente solicite un nuevo consentimiento.
+8. **Degradación limpia**: si `WORKSPACE_ENABLED=false` o el archivo en `GOOGLE_CREDENTIALS_PATH` no existe, `src.chat_cli` arranca normalmente usando solo herramientas locales.
+
+## Seguridad y modelo BYO (repositorio público)
+
+- **Archivos que JAMÁS deben subirse a Git** (protegidos en `.gitignore`): `.env`, `.env.*` (solo `.env.example` está versionado), `secrets/`, `client_secret*.json`, `credentials*.json`, `token*.json`, `data/`, `logs/` y `.sandbox/`.
+- **Tokens fuera de SQLite y logs**: los tokens OAuth viven únicamente en `GOOGLE_TOKEN_PATH`; jamás se escriben en `data/viernes_memory.db` ni en `logs/audit.jsonl`.
+- **Riesgo de `shell=True` en `shell_exec` y mitigación**: `LocalDesktopEngine.shell_exec` usa `subprocess.run(..., shell=True, timeout=15)` para soportar comandos y built-ins de terminal de Windows (como `dir` o `python --version`), lo cual conlleva riesgo inherente de inyección si se ejecutara sin control. Como mitigación:
+  1. `shell_exec` está fijada como herramienta de alto impacto en `config/openjarvis.yaml` y solo puede ejecutarse pasando por `ViernesRunner` + `ApprovalVerifier`.
+  2. El código OTP se entrega únicamente fuera de banda (`challenge_notifier`), se almacena solo como hash SHA-256 con TTL e intentos limitados y jamás entra al contexto de Gemini.
+  3. Antes de solicitar el OTP, `chat_cli.py` imprime el **comando crudo completo sin abreviar ni parafrasear** para inspección humana obligatoria.
+  4. Todo intento y decisión queda registrado en `logs/audit.jsonl`.
 
 ## Cómo ejecutar las CLIs
 
@@ -94,7 +137,7 @@ python -m src.runner_demo
 python -m src.main
 ```
 
-En `src.chat_cli` puedes usar `/deep <mensaje>` para activar `GEMINI_DEEP_MODEL` (`gemini-4-neon`) únicamente en ese turno aislado sin arrastrar el historial normal, `/done <id>` para completar un recordatorio, `/forget <id>` para borrar un recuerdo, `/reset` para reiniciar el contexto y `/exit` para salir. Opcionalmente configura `BROWSER_PATH` y `BROWSER_PROFILE` en `.env` para abrir URLs en un navegador/perfil concreto (p. ej. Brave). Todas las CLIs leen la identidad exclusivamente desde `config/identity.yaml` y registran cada evento en `logs/audit.jsonl`. Consulta [docs/openjarvis_pin.md](docs/openjarvis_pin.md) para el procedimiento de fijación de `open-jarvis/OpenJarvis`.
+En `src.chat_cli` puedes usar `/deep <mensaje>` para activar `GEMINI_DEEP_MODEL` (`gemini-4-neon`) únicamente en ese turno aislado sin arrastrar el historial normal, `/done <id>` para completar un recordatorio, `/del <id>` para eliminar un recordatorio permanentemente, `/forget <id>` para borrar un recuerdo, `/reset` para reiniciar el contexto (y limpiar el *taint tracking* de sesión) y `/exit` para salir. Opcionalmente configura `BROWSER_PATH` y `BROWSER_PROFILE` en `.env` para abrir URLs en un navegador/perfil concreto (p. ej. Brave). Todas las CLIs leen la identidad exclusivamente desde `config/identity.yaml` y registran cada evento en `logs/audit.jsonl`. Consulta [docs/openjarvis_pin.md](docs/openjarvis_pin.md) para el procedimiento de fijación de `open-jarvis/OpenJarvis`.
 
 ## Cómo ejecutar las pruebas
 
