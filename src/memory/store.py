@@ -15,6 +15,15 @@ DEFAULT_MEMORY_DB_PATH = PROJECT_ROOT / "data" / "viernes_memory.db"
 ALLOWED_RECURRENCES = frozenset({"yearly"})
 VALID_REMINDER_STATUSES = frozenset({"pending", "done"})
 
+
+class _Unset:
+    """Sentinel distinguishing an omitted parameter from an explicit None."""
+
+    __slots__ = ()
+
+
+_UNSET = _Unset()
+
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 _SENSITIVE_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -519,3 +528,107 @@ class MemoryStore:
                     raise
             finally:
                 conn.isolation_level = previous_isolation
+
+    def update_reminder(
+        self,
+        reminder_id: int,
+        title: str | None = None,
+        due_at_utc: datetime | str | None = None,
+        recurrence: str | None | _Unset = _UNSET,
+        *,
+        tz: tzinfo | None = None,
+    ) -> dict[str, Any] | None:
+        """Update title, due_at_utc, and/or recurrence of a pending reminder.
+
+        Uses `_UNSET` to distinguish omitting `recurrence` (keep current value)
+        from passing `None` (clear recurrence). Returns `None` if the reminder
+        does not exist or is already `done`.
+        """
+        if isinstance(reminder_id, bool) or not isinstance(reminder_id, int) or reminder_id <= 0:
+            raise ValueError("reminder_id must be a positive integer.")
+
+        if title is None and due_at_utc is None and isinstance(recurrence, _Unset):
+            raise ValueError(
+                "At least one field (title, due_at_utc, or recurrence) must be provided."
+            )
+
+        new_title: str | None = None
+        if title is not None:
+            cleaned_title = title.strip()
+            if not cleaned_title:
+                raise ValueError("Reminder title must not be empty.")
+            _reject_sensitive_content(cleaned_title)
+            new_title = cleaned_title
+
+        new_due_str: str | None = None
+        if due_at_utc is not None:
+            effective_tz = tz if tz is not None else self._local_tz
+            due_dt_utc = _parse_utc_timestamp(due_at_utc, local_tz=effective_tz)
+            new_due_str = _format_utc(due_dt_utc)
+
+        update_recurrence = not isinstance(recurrence, _Unset)
+        new_recurrence: str | None = None
+        if update_recurrence and recurrence is not None:
+            candidate = recurrence.strip().lower()
+            if candidate:
+                if candidate not in ALLOWED_RECURRENCES:
+                    allowed_str = ", ".join(sorted(ALLOWED_RECURRENCES))
+                    raise ValueError(
+                        f"Unsupported recurrence '{recurrence}'. "
+                        f"Allowed values: {allowed_str} or None."
+                    )
+                new_recurrence = candidate
+
+        with self._lock, self._connection() as conn:
+            previous_isolation = conn.isolation_level
+            conn.isolation_level = None
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    row = conn.execute(
+                        "SELECT id, title, due_at_utc, recurrence, status "
+                        "FROM reminders WHERE id = ?",
+                        (reminder_id,),
+                    ).fetchone()
+                    if row is None or row["status"] != "pending":
+                        conn.execute("ROLLBACK")
+                        return None
+
+                    final_title = new_title if new_title is not None else str(row["title"])
+                    final_due = new_due_str if new_due_str is not None else str(row["due_at_utc"])
+                    final_recurrence = new_recurrence if update_recurrence else row["recurrence"]
+
+                    cursor = conn.execute(
+                        """
+                        UPDATE reminders
+                        SET title = ?, due_at_utc = ?, recurrence = ?
+                        WHERE id = ? AND status = 'pending'
+                        """,
+                        (final_title, final_due, final_recurrence, reminder_id),
+                    )
+                    if cursor.rowcount != 1:
+                        conn.execute("ROLLBACK")
+                        return None
+
+                    updated_row = conn.execute(
+                        "SELECT id, title, due_at_utc, recurrence, status, created_at_utc "
+                        "FROM reminders WHERE id = ?",
+                        (reminder_id,),
+                    ).fetchone()
+                    conn.execute("COMMIT")
+                    return _row_to_reminder(updated_row) if updated_row is not None else None
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.isolation_level = previous_isolation
+
+    def delete_reminder(self, reminder_id: int) -> bool:
+        """Physically delete a reminder without triggering yearly rescheduling."""
+        if isinstance(reminder_id, bool) or not isinstance(reminder_id, int) or reminder_id <= 0:
+            raise ValueError("reminder_id must be a positive integer.")
+
+        with self._lock, self._connection() as conn:
+            with conn:
+                cursor = conn.execute("DELETE FROM reminders WHERE id = ?", (reminder_id,))
+                return cursor.rowcount > 0

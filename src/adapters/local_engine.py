@@ -13,7 +13,7 @@ import mss
 import mss.tools
 
 from src.adapters.openjarvis_runner import ToolCall
-from src.memory.store import MemoryStore
+from src.memory.store import _DATE_ONLY_RE, _UNSET, MemoryStore, _Unset
 
 ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
 DEFAULT_SHELL_TIMEOUT_SECONDS = 15
@@ -198,13 +198,65 @@ class LocalDesktopEngine:
             raw_title = tool_call.args.get("title")
             raw_due = tool_call.args.get("due_at_utc")
             raw_recurrence = tool_call.args.get("recurrence")
+            raw_all_day = tool_call.args.get("all_day", False)
             if not isinstance(raw_title, str):
                 raise ValueError("reminder_create requires a string 'title' argument.")
             if not isinstance(raw_due, str):
                 raise ValueError("reminder_create requires an ISO-8601 string 'due_at_utc'.")
             if raw_recurrence is not None and not isinstance(raw_recurrence, str):
                 raise ValueError("reminder_create 'recurrence' must be 'yearly' or null.")
-            return self.reminder_create(raw_title, raw_due, recurrence=raw_recurrence)
+            if not isinstance(raw_all_day, bool):
+                raise ValueError("reminder_create 'all_day' must be a boolean.")
+            return self.reminder_create(
+                raw_title,
+                raw_due,
+                recurrence=raw_recurrence,
+                all_day=raw_all_day,
+            )
+
+        if tool_call.name == "reminder_update":
+            raw_id = tool_call.args.get("reminder_id")
+            if isinstance(raw_id, bool) or not isinstance(raw_id, int):
+                raise ValueError("reminder_update requires an integer 'reminder_id'.")
+
+            raw_title = tool_call.args.get("title")
+            if raw_title is not None and not isinstance(raw_title, str):
+                raise ValueError("reminder_update 'title' must be a string.")
+
+            raw_due = tool_call.args.get("due_at_utc")
+            if raw_due is not None and not isinstance(raw_due, str):
+                raise ValueError("reminder_update 'due_at_utc' must be an ISO-8601 string.")
+
+            raw_all_day = tool_call.args.get("all_day", False)
+            if not isinstance(raw_all_day, bool):
+                raise ValueError("reminder_update 'all_day' must be a boolean.")
+
+            parsed_recurrence: str | None | _Unset = _UNSET
+            if "recurrence" in tool_call.args:
+                raw_rec = tool_call.args["recurrence"]
+                if raw_rec is None:
+                    parsed_recurrence = None
+                elif isinstance(raw_rec, str):
+                    cleaned_rec = raw_rec.strip().lower()
+                    parsed_recurrence = None if cleaned_rec in {"", "none"} else raw_rec
+                else:
+                    raise ValueError(
+                        "reminder_update 'recurrence' must be 'yearly', 'none', or null."
+                    )
+
+            return self.reminder_update(
+                raw_id,
+                title=raw_title,
+                due_at_utc=raw_due,
+                recurrence=parsed_recurrence,
+                all_day=raw_all_day,
+            )
+
+        if tool_call.name == "reminder_delete":
+            raw_id = tool_call.args.get("reminder_id")
+            if isinstance(raw_id, bool) or not isinstance(raw_id, int):
+                raise ValueError("reminder_delete requires an integer 'reminder_id'.")
+            return self.reminder_delete(raw_id)
 
         if tool_call.name == "reminder_list":
             raw_only_due = tool_call.args.get("only_due", False)
@@ -367,13 +419,61 @@ class LocalDesktopEngine:
         title: str,
         due_at_utc: str,
         recurrence: str | None = None,
+        *,
+        all_day: bool = False,
     ) -> dict[str, Any]:
         store = self._require_memory_store()
+        if _DATE_ONLY_RE.fullmatch(due_at_utc.strip()) and not all_day:
+            raise ValueError(
+                "Falta la hora en 'due_at_utc' (se recibió solo la fecha YYYY-MM-DD con "
+                "all_day=False). Pregunta al usuario a qué hora lo quiere o si lo prefiere "
+                "de todo el día (all_day=True)."
+            )
         record = store.add_reminder(title=title, due_at_utc=due_at_utc, recurrence=recurrence)
         return {
             "engine": self.engine_name,
             "tool": "reminder_create",
             "reminder": record,
+        }
+
+    def reminder_update(
+        self,
+        reminder_id: int,
+        *,
+        title: str | None = None,
+        due_at_utc: str | None = None,
+        recurrence: str | None | _Unset = _UNSET,
+        all_day: bool = False,
+    ) -> dict[str, Any]:
+        store = self._require_memory_store()
+        if due_at_utc is not None and _DATE_ONLY_RE.fullmatch(due_at_utc.strip()) and not all_day:
+            raise ValueError(
+                "Falta la hora en 'due_at_utc' (se recibió solo la fecha YYYY-MM-DD con "
+                "all_day=False). Pregunta al usuario a qué hora lo quiere o si lo prefiere "
+                "de todo el día (all_day=True)."
+            )
+        updated = store.update_reminder(
+            reminder_id,
+            title=title,
+            due_at_utc=due_at_utc,
+            recurrence=recurrence,
+        )
+        return {
+            "engine": self.engine_name,
+            "tool": "reminder_update",
+            "reminder_id": reminder_id,
+            "updated": updated is not None,
+            "reminder": updated,
+        }
+
+    def reminder_delete(self, reminder_id: int) -> dict[str, Any]:
+        store = self._require_memory_store()
+        deleted = store.delete_reminder(reminder_id)
+        return {
+            "engine": self.engine_name,
+            "tool": "reminder_delete",
+            "reminder_id": reminder_id,
+            "deleted": deleted,
         }
 
     def reminder_list(self, only_due: bool = False, limit: int = 20) -> dict[str, Any]:

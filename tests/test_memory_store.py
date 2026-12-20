@@ -10,7 +10,7 @@ import pytest
 
 from src.adapters.local_engine import LocalDesktopEngine
 from src.adapters.openjarvis_runner import ToolCall, ViernesRunner, load_openjarvis_config
-from src.brain.gemini_agent import ViernesAgent
+from src.brain.gemini_agent import ViernesAgent, build_system_instruction
 from src.chat_cli import format_startup_reminders, parse_cli_input
 from src.config_loader import IdentityConfig, load_policies
 from src.gate.verifier import ApprovalVerifier
@@ -433,3 +433,218 @@ def test_gitignore_ignores_data_directory() -> None:
     gitignore_path = Path(__file__).resolve().parent.parent / ".gitignore"
     lines = {line.strip() for line in gitignore_path.read_text(encoding="utf-8").splitlines()}
     assert "data/" in lines
+
+
+def test_reminder_create_requires_time_unless_all_day_true(tmp_path: Path) -> None:
+    clock = FakeClock(datetime(2026, 12, 19, 18, 0, 0, tzinfo=timezone.utc))
+    store = MemoryStore(tmp_path / "memory.db", clock=clock, local_tz=UTC_MINUS_6)
+    engine = LocalDesktopEngine(memory_store=store, clock=clock)
+    sandbox = tmp_path / ".sandbox"
+
+    # Solo fecha YYYY-MM-DD sin all_day=True -> rechazado con mensaje claro
+    with pytest.raises(ValueError, match="Falta la hora"):
+        engine.execute(
+            ToolCall(
+                name="reminder_create",
+                args={"title": "Llamar al taller", "due_at_utc": "2026-12-19"},
+            ),
+            sandbox,
+        )
+    assert store.list_reminders(status=None) == []
+
+    # Solo fecha YYYY-MM-DD con all_day=True -> permitido (00:00 local UTC-6 -> 06:00Z)
+    all_day_res = engine.execute(
+        ToolCall(
+            name="reminder_create",
+            args={
+                "title": "Cumpleaños todo el día",
+                "due_at_utc": "2026-12-19",
+                "all_day": True,
+                "recurrence": "yearly",
+            },
+        ),
+        sandbox,
+    )
+    assert all_day_res["reminder"]["due_at_utc"] == "2026-12-19T06:00:00Z"
+    assert all_day_res["reminder"]["recurrence"] == "yearly"
+
+    # Fecha con hora explícita y all_day=False -> permitido directo
+    timed_res = engine.execute(
+        ToolCall(
+            name="reminder_create",
+            args={
+                "title": "Junta de equipo",
+                "due_at_utc": "2026-12-19T20:00:00-06:00",
+            },
+        ),
+        sandbox,
+    )
+    assert timed_res["reminder"]["due_at_utc"] == "2026-12-20T02:00:00Z"
+
+
+def test_update_reminder_edits_fields_clears_recurrence_guards_secrets_and_skips_done() -> None:
+    clock = FakeClock(datetime(2026, 12, 19, 18, 0, 0, tzinfo=timezone.utc))
+    store = MemoryStore(":memory:", clock=clock, local_tz=UTC_MINUS_6)
+    try:
+        created = store.add_reminder(
+            "Renovar licencia",
+            "2026-12-20T15:00:00Z",
+            recurrence="yearly",
+        )
+        rid = created["id"]
+
+        # Solo título -> conserva due_at_utc y recurrence='yearly' (_UNSET)
+        u1 = store.update_reminder(rid, title="Renovar licencia federal")
+        assert u1 is not None
+        assert u1["title"] == "Renovar licencia federal"
+        assert u1["due_at_utc"] == "2026-12-20T15:00:00Z"
+        assert u1["recurrence"] == "yearly"
+
+        # Solo fecha/hora -> conserva título y recurrence='yearly'
+        u2 = store.update_reminder(rid, due_at_utc="2026-12-20T18:30:00-06:00")
+        assert u2 is not None
+        assert u2["title"] == "Renovar licencia federal"
+        assert u2["due_at_utc"] == "2026-12-21T00:30:00Z"
+        assert u2["recurrence"] == "yearly"
+
+        # Limpiar recurrence explícitamente a None
+        u3 = store.update_reminder(rid, recurrence=None)
+        assert u3 is not None
+        assert u3["recurrence"] is None
+
+        # Volver a activar recurrence='yearly'
+        u4 = store.update_reminder(rid, recurrence="yearly")
+        assert u4 is not None
+        assert u4["recurrence"] == "yearly"
+
+        # Rechazo de secretos en el nuevo título sin alterar el registro
+        with pytest.raises(ValueError, match="sensitive"):
+            store.update_reminder(rid, title="password=SuperSecret2026")
+        unchanged = store.get_reminder(rid)
+        assert unchanged is not None
+        assert unchanged["title"] == "Renovar licencia federal"
+
+        # No editar un recordatorio ya marcado como done
+        assert store.mark_reminder_done(rid) is True
+        assert store.update_reminder(rid, title="No debe aplicarse") is None
+        done_row = store.get_reminder(rid)
+        assert done_row is not None
+        assert done_row["status"] == "done"
+        assert done_row["title"] == "Renovar licencia federal"
+
+        # Inexistente -> None
+        assert store.update_reminder(9999, title="Fantasma") is None
+    finally:
+        store.close()
+
+
+def test_delete_reminder_physically_removes_yearly_without_rescheduling() -> None:
+    store = MemoryStore(":memory:")
+    try:
+        yearly = store.add_reminder(
+            "Pago anual club",
+            "2026-12-25T15:00:00Z",
+            recurrence="yearly",
+        )
+        assert store.delete_reminder(yearly["id"]) is True
+        # Borrado físico: NO debe quedar done ni reprogramarse para 2027
+        assert store.get_reminder(yearly["id"]) is None
+        assert store.list_reminders(status=None) == []
+        assert store.delete_reminder(yearly["id"]) is False
+    finally:
+        store.close()
+
+
+def test_runner_reminder_update_and_delete_low_impact_and_audited(tmp_path: Path) -> None:
+    clock = FakeClock(datetime(2026, 12, 19, 18, 0, 0, tzinfo=timezone.utc))
+    store = MemoryStore(tmp_path / "memory.db", clock=clock, local_tz=UTC_MINUS_6)
+    audit_path = tmp_path / "audit.jsonl"
+    audit_logger = AuditLogger(log_path=audit_path)
+    verifier = ApprovalVerifier(policy=load_policies().approval, audit_logger=audit_logger)
+    engine = LocalDesktopEngine(memory_store=store, clock=clock)
+
+    notifier_calls: list[str] = []
+    runner = ViernesRunner(
+        verifier=verifier,
+        audit_logger=audit_logger,
+        config=load_openjarvis_config(),
+        engine=engine,
+        challenge_notifier=lambda req, code: notifier_calls.append(req.id),
+        sandbox_dir=tmp_path / ".sandbox",
+    )
+
+    created = runner.submit(
+        ToolCall(
+            name="reminder_create",
+            args={
+                "title": "Revisar póliza",
+                "due_at_utc": "2026-12-20T16:00:00Z",
+                "recurrence": "yearly",
+            },
+        )
+    )
+    assert created.executed is True
+    assert created.output is not None
+    rid = created.output["reminder"]["id"]
+
+    # Actualizar hora omitiendo recurrence -> conserva 'yearly'
+    upd_time = runner.submit(
+        ToolCall(
+            name="reminder_update",
+            args={"reminder_id": rid, "due_at_utc": "2026-12-20T21:00:00Z"},
+        )
+    )
+    assert upd_time.executed is True
+    assert upd_time.output is not None
+    assert upd_time.output["updated"] is True
+    assert upd_time.output["reminder"]["due_at_utc"] == "2026-12-20T21:00:00Z"
+    assert upd_time.output["reminder"]["recurrence"] == "yearly"
+
+    # Limpiar recurrence con 'none' y editar título
+    upd_clear = runner.submit(
+        ToolCall(
+            name="reminder_update",
+            args={
+                "reminder_id": rid,
+                "title": "Revisar póliza de auto",
+                "recurrence": "none",
+            },
+        )
+    )
+    assert upd_clear.executed is True
+    assert upd_clear.output is not None
+    assert upd_clear.output["reminder"]["title"] == "Revisar póliza de auto"
+    assert upd_clear.output["reminder"]["recurrence"] is None
+
+    # Borrar vía runner sin reprogramar
+    deleted = runner.submit(ToolCall(name="reminder_delete", args={"reminder_id": rid}))
+    assert deleted.executed is True
+    assert deleted.output is not None
+    assert deleted.output["deleted"] is True
+    assert store.list_reminders(status=None) == []
+
+    assert notifier_calls == []
+    audit_lines = [
+        json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines() if line
+    ]
+    assert [entry["action_name"] for entry in audit_lines] == [
+        "reminder_create",
+        "reminder_update",
+        "reminder_update",
+        "reminder_delete",
+    ]
+    assert all(entry["reason"] == "low_impact_auto_allowed" for entry in audit_lines)
+
+
+def test_chat_cli_del_command_and_system_instruction_hotfix_rules() -> None:
+    assert parse_cli_input("/del 4") == ("delete", "4")
+    assert parse_cli_input("/DEL 9") == ("delete", "9")
+    assert parse_cli_input("/del") == ("delete_empty", "")
+
+    sys_prompt = build_system_instruction(
+        IdentityConfig(name="AsistenteDemo", aliases=["Demo"], locale="es-MX")
+    )
+    assert "reminder_update" in sys_prompt
+    assert "reminder_delete" in sys_prompt
+    assert "todo el día" in sys_prompt
+    assert "Viernes" not in sys_prompt

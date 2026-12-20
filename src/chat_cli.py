@@ -21,7 +21,7 @@ from src.telemetry.audit_log import AuditLogger
 
 
 def parse_cli_input(raw_text: str) -> tuple[str, str]:
-    """Classify interactive CLI input into exit, reset, deep, done, forget, or chat."""
+    """Classify interactive CLI input into exit, reset, deep, done, del, forget, or chat."""
     stripped = raw_text.strip()
     lowered = stripped.lower()
 
@@ -37,6 +37,10 @@ def parse_cli_input(raw_text: str) -> tuple[str, str]:
         return "done_empty", ""
     if lowered.startswith("/done "):
         return "done", stripped[6:].strip()
+    if lowered == "/del":
+        return "delete_empty", ""
+    if lowered.startswith("/del "):
+        return "delete", stripped[5:].strip()
     if lowered == "/forget":
         return "forget_empty", ""
     if lowered.startswith("/forget "):
@@ -73,7 +77,7 @@ def format_startup_reminders(reminders: list[dict[str, Any]]) -> str:
     for rem in reminders:
         rec_tag = f" [{rem['recurrence']}]" if rem.get("recurrence") else ""
         lines.append(f"  - #{rem['id']}: {rem['title']} (vence UTC: {rem['due_at_utc']}){rec_tag}")
-    lines.append("  Usa '/done <id>' para marcar uno como completado.")
+    lines.append("  Usa '/done <id>' para completarlo o '/del <id>' para eliminarlo.")
     return "\n".join(lines)
 
 
@@ -195,7 +199,10 @@ def run_chat_cli() -> None:
     print(f"Navegador      : {browser_label}")
     print(f"Memoria SQLite : {memory_store.db_path}")
     print(f"Sandbox dir    : {runner.sandbox_dir}")
-    print("Comandos       : /deep <mensaje> | /done <id> | /forget <id> | /reset | /exit")
+    print(
+        "Comandos       : /deep <mensaje> | /done <id> | /del <id> | "
+        "/forget <id> | /reset | /exit"
+    )
 
     due_today = memory_store.list_due_or_today_reminders()
     alert = format_startup_reminders(due_today)
@@ -230,6 +237,19 @@ def run_chat_cli() -> None:
                 print(f"Recordatorio #{reminder_id} marcado como completado.")
             else:
                 print(f"No se encontró un recordatorio pendiente con ID #{reminder_id}.")
+            continue
+        if command == "delete_empty":
+            print("Uso: /del <id>")
+            continue
+        if command == "delete":
+            reminder_id = _parse_positive_int(payload)
+            if reminder_id is None:
+                print("ID inválido. Uso: /del <id numérico positivo>")
+                continue
+            if memory_store.delete_reminder(reminder_id):
+                print(f"Recordatorio #{reminder_id} eliminado permanentemente.")
+            else:
+                print(f"No se encontró un recordatorio con ID #{reminder_id}.")
             continue
         if command == "forget_empty":
             print("Uso: /forget <id>")
