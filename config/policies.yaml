@@ -1,0 +1,6 @@
+approval:
+  ttl_seconds: 180
+  max_attempts: 2
+  channels_allowed: ["dtmf", "voice"]
+  require_dtmf_fallback_on_low_confidence: true
+  min_stt_confidence: 0.85
