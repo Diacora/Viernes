@@ -64,13 +64,99 @@ _MONTH_NAMES_ES = (
 )
 
 
+_HOUR_WORDS_ES = (
+    "doce",
+    "una",
+    "dos",
+    "tres",
+    "cuatro",
+    "cinco",
+    "seis",
+    "siete",
+    "ocho",
+    "nueve",
+    "diez",
+    "once",
+    "doce",
+)
+
+_TIME_24H_RE = re.compile(
+    r"(?<![\d:])([01]?\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?(?![\d:])(?:\s*(?:hrs?\.?|hs\.?|h\b\.?))?",
+    re.IGNORECASE,
+)
+_NUM_UNIT_MIN_RE = re.compile(r"\b(\d+)\s*mins?\.?\b", re.IGNORECASE)
+_NUM_UNIT_HR_RE = re.compile(r"\b(\d+)\s*(?:hrs?|hs)\.?\b", re.IGNORECASE)
+_NUM_UNIT_SEG_RE = re.compile(r"\b(\d+)\s*segs?\.?\b", re.IGNORECASE)
+_STANDALONE_ABBREV_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bp\.\s*ej\.", re.IGNORECASE), "por ejemplo"),
+    (re.compile(r"\bej\.", re.IGNORECASE), "ejemplo"),
+    (re.compile(r"\betc\.", re.IGNORECASE), "etcétera"),
+    (re.compile(r"\baprox\.", re.IGNORECASE), "aproximadamente"),
+    (re.compile(r"\bmins\.?\b", re.IGNORECASE), "minutos"),
+    (re.compile(r"\bmin\.?\b", re.IGNORECASE), "minutos"),
+    (re.compile(r"\bhrs\.?\b", re.IGNORECASE), "horas"),
+    (re.compile(r"\bsegs\.?\b", re.IGNORECASE), "segundos"),
+)
+
+
+def _format_spanish_time_24h(hour: int, minute: int) -> str:
+    """Convert 24-hour clock time (HH:MM) into natural Spanish spoken form."""
+    if hour == 0:
+        period = "de la noche" if minute == 0 else "de la madrugada"
+    elif 1 <= hour <= 4:
+        period = "de la madrugada"
+    elif 5 <= hour <= 11:
+        period = "de la mañana"
+    elif hour == 12:
+        period = "del día"
+    elif 13 <= hour <= 18:
+        period = "de la tarde"
+    else:
+        period = "de la noche"
+
+    hour_12 = hour % 12
+    hour_word = _HOUR_WORDS_ES[12 if hour_12 == 0 else hour_12]
+
+    if minute == 0:
+        return f"{hour_word} {period}"
+    if minute == 15:
+        return f"{hour_word} y cuarto {period}"
+    if minute == 30:
+        return f"{hour_word} y media {period}"
+    return f"{hour_word} con {minute} {period}"
+
+
+def _replace_time_24h(match: re.Match[str]) -> str:
+    hour = int(match.group(1))
+    minute = int(match.group(2))
+    return _format_spanish_time_24h(hour, minute)
+
+
+def _expand_prosody_abbreviations(text: str) -> str:
+    out = _NUM_UNIT_MIN_RE.sub(
+        lambda m: f"{m.group(1)} {'minuto' if m.group(1) == '1' else 'minutos'}",
+        text,
+    )
+    out = _NUM_UNIT_HR_RE.sub(
+        lambda m: f"{m.group(1)} {'hora' if m.group(1) == '1' else 'horas'}",
+        out,
+    )
+    out = _NUM_UNIT_SEG_RE.sub(
+        lambda m: f"{m.group(1)} {'segundo' if m.group(1) == '1' else 'segundos'}",
+        out,
+    )
+    for pattern, replacement in _STANDALONE_ABBREV_PATTERNS:
+        out = pattern.sub(replacement, out)
+    return out
+
+
 def _format_iso_for_speech(match: re.Match[str]) -> str:
     month_idx = int(match.group(2))
     day = int(match.group(3))
-    hour = match.group(4)
-    minute = match.group(5)
+    hour = int(match.group(4))
+    minute = int(match.group(5))
     month_word = _MONTH_NAMES_ES[month_idx] if 1 <= month_idx <= 12 else match.group(2)
-    return f"{day} de {month_word} a las {hour}:{minute}"
+    return f"{day} de {month_word} a las {_format_spanish_time_24h(hour, minute)}"
 
 
 def sanitize_for_speech(text: str, *, max_chars: int = DEFAULT_MAX_SPEECH_CHARS) -> str:
@@ -96,8 +182,9 @@ def sanitize_for_speech(text: str, *, max_chars: int = DEFAULT_MAX_SPEECH_CHARS)
     # 4. Strip bracketed message/email IDs like [1a2963452ac48a4c]
     cleaned = _BRACKET_ID_RE.sub("", cleaned)
 
-    # 5. Humanize raw ISO-8601 timestamps
+    # 5. Humanize raw ISO-8601 timestamps and 24h HH:MM times for natural Spanish TTS
     cleaned = _ISO_TIMESTAMP_RE.sub(_format_iso_for_speech, cleaned)
+    cleaned = _TIME_24H_RE.sub(_replace_time_24h, cleaned)
 
     # 6. Strip Markdown structural syntax (headings, bullets, blockquotes, bold, backticks)
     cleaned = _HR_RE.sub(" ", cleaned)
@@ -107,11 +194,18 @@ def sanitize_for_speech(text: str, *, max_chars: int = DEFAULT_MAX_SPEECH_CHARS)
     cleaned = _INLINE_MD_RE.sub("", cleaned)
     cleaned = _ITALIC_STAR_RE.sub(r"\1", cleaned)
 
-    # Collapse line breaks into clean spoken pauses
+    # 7. Expand common abbreviations and smooth choppy separators for spoken prosody
+    cleaned = _expand_prosody_abbreviations(cleaned)
+    cleaned = re.sub(r"\s*\|\s*", ", ", cleaned)
+    cleaned = re.sub(r"\s*[—–]\s*", ", ", cleaned)
+
+    # Collapse line breaks into clean spoken pauses without jarring punctuation clusters
     lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
     joined_parts: list[str] = []
-    for line in lines:
-        if line[-1] not in ".!?:;":
+    for idx, line in enumerate(lines):
+        if line.endswith(":") and idx < len(lines) - 1:
+            joined_parts.append(f"{line[:-1].rstrip()},")
+        elif line[-1] not in ".!?:;,":
             joined_parts.append(f"{line}.")
         else:
             joined_parts.append(line)
@@ -120,6 +214,7 @@ def sanitize_for_speech(text: str, *, max_chars: int = DEFAULT_MAX_SPEECH_CHARS)
     result = _MULTI_NEWLINE_RE.sub(" ", result)
     result = _MULTI_SPACE_RE.sub(" ", result)
     result = re.sub(r"\s+([,.;:!?])", r"\1", result)
+    result = re.sub(r"([,!?:;])\.", r"\1", result)
     result = re.sub(r"\.{2,}", ".", result).strip()
 
     if len(result) <= max_chars:

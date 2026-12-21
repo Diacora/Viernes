@@ -11,7 +11,11 @@ from typing import Any
 import pytest
 from google.genai._gaos.types.interactions.createmodelinteraction import CreateModelInteraction
 
-from src.voice.audio_io import VoiceSessionController
+from src.voice.audio_io import (
+    VadConfig,
+    VoiceSessionController,
+    _pcm16_peak_compressed_rms,
+)
 from src.voice.interfaces import (
     AudioBuffer,
     AudioLevelFrame,
@@ -26,6 +30,8 @@ from src.voice.tts import (
     FallbackTTSProvider,
     WindowsSystemSpeechTTSProvider,
     iter_audio_level_frames,
+    validate_tts_pitch,
+    validate_tts_rate,
 )
 
 
@@ -166,7 +172,7 @@ def test_sanitizer_cleans_markdown_ids_urls_iso_timestamps_and_truncates() -> No
     assert "https://" not in cleaned
     assert "un enlace" in cleaned
     assert "T14:30:00-06:00" not in cleaned
-    assert "21 de diciembre a las 14:30" in cleaned
+    assert "21 de diciembre a las dos y media de la tarde" in cleaned
     assert "bloque de código" in cleaned
 
     # Long text truncation around ~450 chars with clear suffix
@@ -496,6 +502,7 @@ def test_pipelined_sentence_streaming_telemetry_and_immediate_barge_in(
         assert len(logs) == 1
         assert "[voice]" in logs[0]
         assert "agent_ms=345" in logs[0]
+        assert "tts_first_chunk_ms=" in logs[0]
         assert "provider=edge" in logs[0]
         assert "rate=24000" in logs[0]
         assert "918273" not in logs[0]
@@ -568,4 +575,415 @@ def test_fallback_edge_to_sapi_reports_sapi_in_telemetry_and_resamples_in_ram(
 
     assert list(tmp_path.rglob("*.wav")) == []
     assert list(tmp_path.rglob("*.mp3")) == []
+
+
+def test_vad_ambient_calibration_auto_stop_brief_pause_no_speech_and_max_cap() -> None:
+    now = [100.0]
+
+    def _clock() -> float:
+        return now[0]
+
+    def _step(
+        capture: _FakeCaptureBackend,
+        *,
+        dt_s: float,
+        rms: float,
+        steps: int = 1,
+    ) -> None:
+        inc = dt_s / steps
+        for _ in range(steps):
+            now[0] += inc
+            capture.emit_mic_level(AudioLevelFrame(rms=rms, low=rms, mid=rms, high=rms * 0.5))
+
+    # 1. Constant room noise calibration (~0.09) -> dynamic start_thr=0.18, end_thr<start_thr; noise never triggers STT
+    capture1 = _FakeCaptureBackend(available=True)
+    stt1 = _FakeSTT("Nunca debe llamarse")
+    states1: list[str] = []
+    vad_logs1: list[str] = []
+    ctrl1 = VoiceSessionController(
+        stt_provider=stt1,
+        tts_provider=_FakeTTS(),
+        capture_backend=capture1,
+        playback_backend=_FakePlaybackBackend(available=True),
+        on_state_change=states1.append,
+        log_fn=vad_logs1.append,
+        vad_config=VadConfig(),
+        clock=_clock,
+        async_workers=False,
+    )
+    assert ctrl1.start_listening() is True
+    _step(capture1, dt_s=0.32, rms=0.09, steps=8)  # calibration ~320 ms
+    assert ctrl1.vad_noise_floor == pytest.approx(0.09)
+    assert ctrl1.vad_start_threshold == pytest.approx(0.18)
+    assert ctrl1.vad_end_threshold < ctrl1.vad_start_threshold
+    assert ctrl1.speech_detected is False
+    # Continuing noise at 0.14 (< 0.18) up to 6.1 s aborts cleanly with ZERO STT calls
+    _step(capture1, dt_s=5.9, rms=0.14, steps=30)
+    assert ctrl1.is_listening is False
+    assert states1[-1] == "idle"
+    assert stt1.calls == []
+    assert any(line.startswith("[vad]") and "reason=no_speech" in line for line in vad_logs1)
+
+    # 2. Real speech -> brief pause (0.6 s < 0.8 s) DOES NOT cut -> 1.8 s silence auto-sends!
+    capture2 = _FakeCaptureBackend(available=True)
+    stt2 = _FakeSTT("Abre mi calendario")
+    transcripts2: list[str] = []
+    states2: list[str] = []
+    ctrl2 = VoiceSessionController(
+        stt_provider=stt2,
+        tts_provider=_FakeTTS(),
+        capture_backend=capture2,
+        playback_backend=_FakePlaybackBackend(available=True),
+        on_state_change=states2.append,
+        on_transcript=transcripts2.append,
+        vad_config=VadConfig(),
+        clock=_clock,
+        async_workers=False,
+    )
+    assert ctrl2.start_listening() is True
+    _step(capture2, dt_s=0.32, rms=0.02, steps=8)  # quiet room -> start_thr min 0.08
+    assert ctrl2.vad_start_threshold == pytest.approx(0.08)
+    assert ctrl2.vad_end_threshold == pytest.approx(0.04)
+
+    # Sustained speech >= 140 ms sets speech_detected = True
+    _step(capture2, dt_s=0.25, rms=0.45, steps=5)
+    assert ctrl2.speech_detected is True
+    assert ctrl2.is_listening is True
+
+    # Brief pause (0.6 s < 0.8 s) MUST NOT cut recording
+    _step(capture2, dt_s=0.60, rms=0.02, steps=6)
+    assert ctrl2.is_listening is True
+    assert stt2.calls == []
+
+    # Speech resumes -> resets silence timer
+    _step(capture2, dt_s=0.30, rms=0.42, steps=3)
+    assert ctrl2.is_listening is True
+
+    # Continuous silence >= 1.8 s (measured from first silent frame) triggers auto-stop + STT
+    _step(capture2, dt_s=1.5, rms=0.02, steps=15)
+    assert ctrl2.is_listening is True
+    _step(capture2, dt_s=0.45, rms=0.02, steps=5)
+    assert ctrl2.is_listening is False
+    assert len(stt2.calls) == 1
+    assert transcripts2 == ["Abre mi calendario"]
+    assert states2[-1] == "idle"
+
+    # 3. Hard max duration cap (~25 s) terminates continuous speech cleanly
+    capture3 = _FakeCaptureBackend(available=True)
+    stt3 = _FakeSTT("Dictado largo")
+    transcripts3: list[str] = []
+    ctrl3 = VoiceSessionController(
+        stt_provider=stt3,
+        tts_provider=_FakeTTS(),
+        capture_backend=capture3,
+        playback_backend=_FakePlaybackBackend(available=True),
+        on_transcript=transcripts3.append,
+        vad_config=VadConfig(max_record_ms=25000.0),
+        clock=_clock,
+        async_workers=False,
+    )
+    assert ctrl3.start_listening() is True
+    _step(capture3, dt_s=0.32, rms=0.02, steps=4)
+    _step(capture3, dt_s=0.30, rms=0.45, steps=3)
+    assert ctrl3.speech_detected is True
+    _step(capture3, dt_s=24.5, rms=0.45, steps=25)
+    assert ctrl3.is_listening is False
+    assert len(stt3.calls) == 1
+    assert transcripts3 == ["Dictado largo"]
+
+
+def test_toggle_listening_semantics_idle_listening_and_speaking() -> None:
+    now = [10.0]
+    capture = _FakeCaptureBackend(available=True)
+    playback = _FakePlaybackBackend(available=True, auto_finish=False)
+    stt = _FakeSTT("Envío manual")
+    transcripts: list[str] = []
+    states: list[str] = []
+
+    ctrl = VoiceSessionController(
+        stt_provider=stt,
+        tts_provider=_FakeTTS(),
+        capture_backend=capture,
+        playback_backend=playback,
+        on_state_change=states.append,
+        on_transcript=transcripts.append,
+        clock=lambda: now[0],
+        async_workers=False,
+    )
+
+    # 1. speaking -> toggle_listening stops TTS immediately & returns to idle WITHOUT opening mic
+    assert ctrl.speak("Hablando respuesta larga.") is True
+    assert ctrl.is_speaking is True
+    assert ctrl.toggle_listening() == "stopped_speaking"
+    assert ctrl.is_speaking is False
+    assert ctrl.is_listening is False
+    assert capture.started is False
+    assert states[-1] == "idle"
+
+    # 2. idle -> listening; pressing again BEFORE speech cancels to idle with ZERO STT calls
+    assert ctrl.toggle_listening() == "listening"
+    assert ctrl.is_listening is True
+    assert ctrl.toggle_listening() == "cancelled"
+    assert ctrl.is_listening is False
+    assert stt.calls == []
+    assert states[-1] == "idle"
+
+    # 3. idle -> listening; after real speech detected, pressing cuts & sends immediately
+    assert ctrl.toggle_listening() == "listening"
+    for _ in range(8):
+        now[0] += 0.05
+        capture.emit_mic_level(AudioLevelFrame(rms=0.02))
+    for _ in range(5):
+        now[0] += 0.06
+        capture.emit_mic_level(AudioLevelFrame(rms=0.50))
+    assert ctrl.speech_detected is True
+    assert ctrl.toggle_listening() == "transcribing"
+    assert ctrl.is_listening is False
+    assert len(stt.calls) == 1
+    assert transcripts == ["Envío manual"]
+
+    # 4. Normal playback finish keeps strict half-duplex (mic stays closed) and returns to idle
+    assert ctrl.speak("Listo.") is True
+    assert ctrl.is_speaking is True
+    assert capture.started is False
+    playback.finish_now()
+    assert ctrl.is_speaking is False
+    assert ctrl.is_listening is False
+    assert capture.started is False
+    assert states[-1] == "idle"
+
+
+def test_sanitizer_spanish_prosody_times_and_abbreviations() -> None:
+    sample = (
+        "Tienes junta a las 09:00 y otra a las 20:30 hrs.\n"
+        "Comida a las 12:00 | duración aprox. 45 min y 2 hrs, p. ej. 1 min de pausa, etc."
+    )
+    cleaned = sanitize_for_speech(sample)
+    assert "nueve de la mañana" in cleaned
+    assert "ocho y media de la noche" in cleaned
+    assert "doce del día" in cleaned
+    assert "45 minutos" in cleaned
+    assert "2 horas" in cleaned
+    assert "1 minuto" in cleaned
+    assert "por ejemplo" in cleaned
+    assert "aproximadamente" in cleaned
+    assert "etcétera" in cleaned
+    assert "09:00" not in cleaned
+    assert "20:30" not in cleaned
+    assert "12:00" not in cleaned
+    assert "|" not in cleaned
+
+
+def test_edge_tts_rate_and_pitch_validation_and_env_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert validate_tts_rate(None) == "+0%"
+    assert validate_tts_rate("+8%") == "+8%"
+    assert validate_tts_rate("-15%") == "-15%"
+    assert validate_tts_pitch(None) == "+0Hz"
+    assert validate_tts_pitch("+5Hz") == "+5Hz"
+    assert validate_tts_pitch("-10Hz") == "-10Hz"
+
+    for bad_rate in ("8%", "fast", "+200%", "-60%", '"+5%"/><break/>', "+5%\nmal"):
+        with pytest.raises(ValueError):
+            validate_tts_rate(bad_rate)
+
+    for bad_pitch in ("5Hz", "+0hz", "+150Hz", "-120Hz", '"+0Hz"/><evil/>'):
+        with pytest.raises(ValueError):
+            validate_tts_pitch(bad_pitch)
+
+    monkeypatch.setenv("VOICE_TTS_RATE", "+8%")
+    monkeypatch.setenv("VOICE_TTS_PITCH", "-4Hz")
+    provider = EdgeTTSProvider()
+    assert provider.rate == "+8%"
+    assert provider.pitch == "-4Hz"
+
+
+def test_vad_speaking_immediately_at_t0_does_not_poison_floor_or_lose_start() -> None:
+    now = [50.0]
+    initial_pcm = _generate_sine_pcm16(440.0, duration_s=0.4, sample_rate=16000)
+    capture = _FakeCaptureBackend(available=True, pcm_bytes=initial_pcm)
+    stt = _FakeSTT("Oye recuerda comprar café hoy")
+    transcripts: list[str] = []
+    logs: list[str] = []
+
+    ctrl = VoiceSessionController(
+        stt_provider=stt,
+        tts_provider=_FakeTTS(),
+        capture_backend=capture,
+        playback_backend=_FakePlaybackBackend(available=True),
+        on_transcript=transcripts.append,
+        log_fn=logs.append,
+        vad_config=VadConfig(),
+        clock=lambda: now[0],
+        async_workers=False,
+    )
+
+    assert ctrl.start_listening() is True
+    # User speaks at normal conversational volume (0.28) from t=0 during the 300 ms calibration window!
+    for _ in range(9):
+        now[0] += 0.04
+        capture.emit_mic_level(AudioLevelFrame(rms=0.28, low=0.24, mid=0.26, high=0.15))
+
+    # Anti-poisoning cap prevents noise_floor from rising to 0.28 -> start_thr stays <= 0.20
+    assert ctrl.vad_noise_floor <= ctrl.vad_config.max_noise_floor
+    assert ctrl.vad_start_threshold <= 0.20 + 1e-6
+    assert ctrl.vad_end_threshold < ctrl.vad_start_threshold
+    # Replay of calibration frames immediately recognized speech starting at t=0
+    assert ctrl.speech_detected is True
+    assert ctrl.is_listening is True
+
+    # Soft trailing syllables (rms=0.14 > end_thr=0.11, even though < start_thr=0.20) keep recording alive!
+    for _ in range(15):
+        now[0] += 0.10
+        capture.emit_mic_level(AudioLevelFrame(rms=0.14))
+    assert ctrl.is_listening is True
+    assert stt.calls == []
+
+    # Final silence >= 1.8 s closes cleanly and delivers the full buffer captured since t=0
+    for _ in range(20):
+        now[0] += 0.10
+        capture.emit_mic_level(AudioLevelFrame(rms=0.02))
+
+    assert ctrl.is_listening is False
+    assert len(stt.calls) == 1
+    assert stt.calls[0].pcm_bytes == initial_pcm
+    assert transcripts == ["Oye recuerda comprar café hoy"]
+
+
+def test_vad_realistic_spanish_phrase_with_valleys_pause_and_single_frame_hangover_reset() -> None:
+    now = [200.0]
+    capture = _FakeCaptureBackend(available=True)
+    stt = _FakeSTT("Agéndame una junta mañana por la tarde con el equipo")
+    transcripts: list[str] = []
+    logs: list[str] = []
+
+    ctrl = VoiceSessionController(
+        stt_provider=stt,
+        tts_provider=_FakeTTS(),
+        capture_backend=capture,
+        playback_backend=_FakePlaybackBackend(available=True),
+        on_transcript=transcripts.append,
+        log_fn=logs.append,
+        vad_config=VadConfig(),
+        clock=lambda: now[0],
+        async_workers=False,
+    )
+
+    def _emit(dt_s: float, rms: float, steps: int = 1) -> None:
+        inc = dt_s / steps
+        for _ in range(steps):
+            now[0] += inc
+            capture.emit_mic_level(AudioLevelFrame(rms=rms))
+
+    assert ctrl.start_listening() is True
+    # Quiet ambient calibration (~320 ms, floor=0.02 -> start_thr=0.08, end_thr=0.04)
+    _emit(0.32, 0.02, steps=8)
+    assert ctrl.vad_start_threshold == pytest.approx(0.08)
+    assert ctrl.vad_end_threshold == pytest.approx(0.04)
+
+    # 1. Strong first half of phrase
+    _emit(0.30, 0.48, steps=6)
+    assert ctrl.speech_detected is True
+
+    # 2. Soft valley strictly between end_thr (0.04) and start_thr (0.08) -> MUST keep listening
+    _emit(1.20, 0.06, steps=12)
+    assert ctrl.is_listening is True
+    assert stt.calls == []
+
+    # 3. Mid-sentence pause of 1.1 s (< 1.8 s) -> MUST NOT cut
+    _emit(1.10, 0.015, steps=11)
+    assert ctrl.is_listening is True
+    assert stt.calls == []
+
+    # 4. A SINGLE frame above end_thr (0.055) immediately resets silence counter to 0!
+    _emit(0.05, 0.055, steps=1)
+    assert ctrl.is_listening is True
+
+    # Another 1.1 s pause right after that single frame MUST STILL NOT cut (proves reset to 0!)
+    _emit(1.10, 0.015, steps=11)
+    assert ctrl.is_listening is True
+    assert stt.calls == []
+
+    # 5. Second half of sentence
+    _emit(0.45, 0.42, steps=9)
+    assert ctrl.is_listening is True
+
+    # 6. Final silence >= 1.8 s sends complete phrase
+    _emit(1.95, 0.015, steps=20)
+    assert ctrl.is_listening is False
+    assert len(stt.calls) == 1
+    assert transcripts == ["Agéndame una junta mañana por la tarde con el equipo"]
+
+    # 7. Multi-window peak RMS preserves speech inside a 48 kHz chunk even if trailing 5 ms is silent
+    voice_head = _generate_sine_pcm16(350.0, duration_s=0.04, sample_rate=48000, amplitude=0.35)
+    silent_tail = b"\x00\x00" * int(48000 * 0.02)
+    chunk_48k = voice_head + silent_tail
+    tail_only = analyze_pcm16_frame(chunk_48k[-512:], sample_rate=48000, channels=1)
+    assert tail_only.rms == 0.0
+    assert _pcm16_peak_compressed_rms(chunk_48k) > 0.35
+
+
+def test_vad_telemetry_log_format_security_and_env_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import re
+
+    monkeypatch.setenv("VOICE_VAD_SILENCE_MS", "2100")
+    monkeypatch.setenv("VOICE_VAD_NO_SPEECH_MS", "7000")
+    env_cfg = VadConfig.from_env()
+    assert env_cfg.silence_timeout_ms == pytest.approx(2100.0)
+    assert env_cfg.no_speech_timeout_ms == pytest.approx(7000.0)
+
+    now = [300.0]
+    capture = _FakeCaptureBackend(available=True)
+    stt = _FakeSTT("Secreto OTP 918273 texto privado")
+    logs: list[str] = []
+
+    ctrl = VoiceSessionController(
+        stt_provider=stt,
+        tts_provider=_FakeTTS(),
+        capture_backend=capture,
+        playback_backend=_FakePlaybackBackend(available=True),
+        log_fn=logs.append,
+        clock=lambda: now[0],
+        async_workers=False,
+    )
+    assert ctrl.vad_config.silence_timeout_ms == pytest.approx(2100.0)
+    assert ctrl.vad_config.no_speech_timeout_ms == pytest.approx(7000.0)
+
+    # Trigger silence auto-stop and verify exact [vad] telemetry line with zero sensitive content
+    assert ctrl.start_listening() is True
+    for _ in range(8):
+        now[0] += 0.04
+        capture.emit_mic_level(AudioLevelFrame(rms=0.02))
+    for _ in range(6):
+        now[0] += 0.05
+        capture.emit_mic_level(AudioLevelFrame(rms=0.50))
+    for _ in range(23):
+        now[0] += 0.10
+        capture.emit_mic_level(AudioLevelFrame(rms=0.01))
+
+    assert ctrl.is_listening is False
+    vad_lines = [line for line in logs if line.startswith("[vad]")]
+    assert len(vad_lines) == 1
+    vad_line = vad_lines[0]
+    assert re.fullmatch(
+        r"\[vad\] floor=\d+\.\d{3} start_thr=\d+\.\d{3} end_thr=\d+\.\d{3} "
+        r"peak=\d+\.\d{3} dur_ms=\d+ speech_ms=\d+ reason=(silence|no_speech|manual|max_cap)",
+        vad_line,
+    ), f"Unexpected [vad] format: {vad_line}"
+    assert "reason=silence" in vad_line
+    assert "918273" not in vad_line
+    assert "Secreto" not in vad_line
+    assert "privado" not in vad_line
+
+    # Verify manual reason too
+    logs.clear()
+    assert ctrl.start_listening() is True
+    now[0] += 0.2
+    assert ctrl.toggle_listening() == "cancelled"
+    assert any(line.startswith("[vad]") and "reason=manual" in line for line in logs)
+
+
 

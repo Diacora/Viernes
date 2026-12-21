@@ -747,10 +747,21 @@ def test_voice_controls_mute_toggle_and_plain_text_transcript_rendering(
         )
         assert controller.card.voice_btn.text() == "Detener voz"
 
-        # Clicking voice button while speaking stops speech cleanly
+        # Clicking voice button while speaking stops speech cleanly without opening mic
+        toggles_before = stub_voice.toggles
         controller.card.voice_btn.click()
         qt_app.processEvents()
         assert stub_voice.stopped >= 1
+        assert stub_voice.toggles == toggles_before
+
+        # Pressing Ctrl+Alt+Space (voice hotkey) while speaking stops TTS & returns to idle without opening mic
+        stub_voice.is_speaking = True
+        stopped_before = stub_voice.stopped
+        controller.voice_hotkey_manager.triggered.emit()  # type: ignore[union-attr]
+        qt_app.processEvents()
+        assert stub_voice.stopped == stopped_before + 1
+        assert stub_voice.toggles == toggles_before
+        assert runtime.state is RuntimeState.IDLE
 
         # Mute toggle silences subsequent assistant speech
         controller.card.mute_tts_toggle.setChecked(True)

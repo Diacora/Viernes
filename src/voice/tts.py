@@ -4,6 +4,7 @@ import asyncio
 import base64
 import io
 import os
+import re
 import subprocess
 import sys
 import wave
@@ -13,7 +14,50 @@ from typing import Any
 from src.voice.interfaces import AudioBuffer, AudioLevelFrame, TTSProvider, analyze_pcm16_frame
 
 DEFAULT_EDGE_TTS_VOICE = "es-MX-DaliaNeural"
+DEFAULT_EDGE_TTS_RATE = "+0%"
+DEFAULT_EDGE_TTS_PITCH = "+0Hz"
 DEFAULT_TTS_SAMPLE_RATE = 24000
+
+_TTS_RATE_RE = re.compile(r"^([+-])(\d{1,3})%$")
+_TTS_PITCH_RE = re.compile(r"^([+-])(\d{1,3})Hz$")
+
+
+def validate_tts_rate(raw: str | None) -> str:
+    """Validate edge-tts rate string (e.g. '+8%', '-10%') strictly to prevent SSML injection."""
+    if raw is None or not raw.strip():
+        return DEFAULT_EDGE_TTS_RATE
+    cleaned = raw.strip()
+    match = _TTS_RATE_RE.fullmatch(cleaned)
+    if not match:
+        raise ValueError(
+            f"VOICE_TTS_RATE inválido: '{raw}'. Usa formato con signo y '%', p. ej. '+0%', '+8%' o '-10%'."
+        )
+    magnitude = int(match.group(2))
+    signed = -magnitude if match.group(1) == "-" else magnitude
+    if not (-50 <= signed <= 100):
+        raise ValueError(
+            f"VOICE_TTS_RATE fuera de rango seguro (-50% a +100%): '{cleaned}'."
+        )
+    return cleaned
+
+
+def validate_tts_pitch(raw: str | None) -> str:
+    """Validate edge-tts pitch string (e.g. '+0Hz', '-10Hz') strictly to prevent SSML injection."""
+    if raw is None or not raw.strip():
+        return DEFAULT_EDGE_TTS_PITCH
+    cleaned = raw.strip()
+    match = _TTS_PITCH_RE.fullmatch(cleaned)
+    if not match:
+        raise ValueError(
+            f"VOICE_TTS_PITCH inválido: '{raw}'. Usa formato con signo y 'Hz', p. ej. '+0Hz', '+5Hz' o '-5Hz'."
+        )
+    magnitude = int(match.group(2))
+    signed = -magnitude if match.group(1) == "-" else magnitude
+    if not (-100 <= signed <= 100):
+        raise ValueError(
+            f"VOICE_TTS_PITCH fuera de rango seguro (-100Hz a +100Hz): '{cleaned}'."
+        )
+    return cleaned
 
 
 def short_provider_tag(provider_name: str) -> str:
@@ -102,11 +146,17 @@ class EdgeTTSProvider:
         self,
         *,
         voice: str | None = None,
+        rate: str | None = None,
+        pitch: str | None = None,
         sample_rate: int = DEFAULT_TTS_SAMPLE_RATE,
         mp3_fetcher: Callable[[str, str], bytes] | None = None,
         mp3_decoder: Callable[[bytes, int], AudioBuffer] | None = None,
     ) -> None:
         self.voice = (voice or os.getenv("VOICE_TTS_NAME") or DEFAULT_EDGE_TTS_VOICE).strip()
+        raw_rate = rate if rate is not None else os.getenv("VOICE_TTS_RATE")
+        raw_pitch = pitch if pitch is not None else os.getenv("VOICE_TTS_PITCH")
+        self.rate = validate_tts_rate(raw_rate)
+        self.pitch = validate_tts_pitch(raw_pitch)
         self.sample_rate = int(sample_rate)
         self._mp3_fetcher = mp3_fetcher
         self._mp3_decoder = mp3_decoder
@@ -118,7 +168,12 @@ class EdgeTTSProvider:
         import edge_tts
 
         async def _collect() -> bytes:
-            communicate = edge_tts.Communicate(text=text, voice=voice_name)
+            communicate = edge_tts.Communicate(
+                text=text,
+                voice=voice_name,
+                rate=self.rate,
+                pitch=self.pitch,
+            )
             chunks = bytearray()
             async for chunk in communicate.stream():
                 if chunk.get("type") == "audio":
