@@ -12,6 +12,7 @@ from src.adapters.google_workspace_engine import (
     DEFAULT_CREDENTIALS_PATH,
     DEFAULT_TOKEN_PATH,
     GoogleWorkspaceEngine,
+    WorkspaceError,
 )
 from src.adapters.local_engine import LocalDesktopEngine
 from src.adapters.openjarvis_runner import (
@@ -22,6 +23,13 @@ from src.adapters.openjarvis_runner import (
 )
 from src.brain.gemini_agent import ViernesAgent
 from src.config_loader import load_identity, load_policies
+from src.core.brief import (
+    ALLOWED_BRIEF_READ_TOOLS,
+    BRIEF_SYNTHESIS_MODEL,
+    BriefEngine,
+    BriefReport,
+    format_brief_terminal,
+)
 from src.gate.models import ApprovalChannel, ApprovalRequest, Decision
 from src.gate.verifier import ApprovalVerifier
 from src.memory.store import MemoryStore
@@ -29,7 +37,7 @@ from src.telemetry.audit_log import AuditLogger
 
 
 def parse_cli_input(raw_text: str) -> tuple[str, str]:
-    """Classify interactive CLI input into exit, reset, deep, done, del, forget, or chat."""
+    """Classify interactive CLI input into exit, reset, brief, deep, done, del, forget, or chat."""
     stripped = raw_text.strip()
     lowered = stripped.lower()
 
@@ -37,6 +45,8 @@ def parse_cli_input(raw_text: str) -> tuple[str, str]:
         return "exit", ""
     if lowered == "/reset":
         return "reset", ""
+    if lowered == "/brief" or lowered.startswith("/brief "):
+        return "brief", stripped[6:].strip()
     if lowered == "/deep":
         return "deep_empty", ""
     if lowered.startswith("/deep "):
@@ -54,6 +64,19 @@ def parse_cli_input(raw_text: str) -> tuple[str, str]:
     if lowered.startswith("/forget "):
         return "forget", stripped[8:].strip()
     return "chat", stripped
+
+
+def execute_brief_command(
+    brief_engine: BriefEngine,
+    agent: ViernesAgent,
+    *,
+    assistant_name: str,
+) -> tuple[BriefReport, str]:
+    """Run read-only /brief, mark the session tainted until /reset, and format output."""
+    report = brief_engine.generate_brief()
+    agent.register_brief_report(report)
+    rendered = format_brief_terminal(report, assistant_name=assistant_name)
+    return report, rendered
 
 
 def parse_local_confirm_answer(raw_text: str) -> bool:
@@ -311,21 +334,42 @@ def run_chat_cli() -> None:
         include_workspace_tools=include_workspace_tools,
     )
 
+    brief_read_executor = None
+    if include_workspace_tools:
+
+        def _brief_read_via_runner(call: ToolCall) -> dict[str, Any]:
+            if call.name not in ALLOWED_BRIEF_READ_TOOLS:
+                raise PermissionError(f"/brief solo permite lecturas; bloqueada '{call.name}'.")
+            res = runner.submit(call)
+            if not res.executed or res.output is None:
+                raise WorkspaceError(f"Lectura '{call.name}' no ejecutada ({res.status}).")
+            return res.output
+
+        brief_read_executor = _brief_read_via_runner
+
+    brief_engine = BriefEngine(
+        memory_store=memory_store,
+        read_executor=brief_read_executor,
+        llm_client=agent.client,
+        synthesis_model=BRIEF_SYNTHESIS_MODEL,
+    )
+
     browser_label = (
         f"{browser_path} (perfil: {browser_profile or 'predeterminado'})"
         if browser_path
         else "predeterminado del sistema"
     )
-    print(f"=== {identity.name} ({identity.locale}) — Chat Local Sprint 5A ===")
+    print(f"=== {identity.name} ({identity.locale}) — Chat Local Sprint 5B ===")
     print(f"Alias          : {', '.join(identity.aliases)}")
     print(f"Modelo normal  : {agent.model}")
     print(f"Modelo /deep   : {agent.deep_model}")
     print(f"Navegador      : {browser_label}")
     print(f"Workspace      : {workspace_status}")
+    print(f"Rúbrica /brief : {brief_engine.config_source} (tz: {brief_engine.config.timezone})")
     print(f"Memoria SQLite : {memory_store.db_path}")
     print(f"Sandbox dir    : {runner.sandbox_dir}")
     print(
-        "Comandos       : /deep <mensaje> | /done <id> | /del <id> | "
+        "Comandos       : /brief | /deep <mensaje> | /done <id> | /del <id> | "
         "/forget <id> | /reset | /exit"
     )
 
@@ -346,6 +390,18 @@ def run_chat_cli() -> None:
         if command == "reset":
             agent.reset_conversation()
             print("Contexto de conversación reiniciado.")
+            continue
+        if command == "brief":
+            try:
+                _, rendered_brief = execute_brief_command(
+                    brief_engine,
+                    agent,
+                    assistant_name=identity.name,
+                )
+                print(rendered_brief)
+                print()
+            except Exception as exc:
+                print(f"Error al generar /brief: {exc}")
             continue
         if command == "deep_empty":
             print("Uso: /deep <mensaje>")

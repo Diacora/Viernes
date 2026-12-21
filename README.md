@@ -1,6 +1,6 @@
-# Viernes (Sprints 1–5A)
+# Viernes (Sprints 1–5B)
 
-Asistente personal local-first en Python con arquitectura modular, cerebro conversacional Gemini (`google-genai`), memoria persistente local en SQLite, integración opcional de Google Workspace (Gmail + Calendar) bajo modelo **BYO (*Bring Your Own Credentials*)** y compuerta de aprobación **human-in-the-loop**.
+Asistente personal local-first en Python con arquitectura modular, cerebro conversacional Gemini (`google-genai`), memoria persistente local en SQLite, integración opcional de Google Workspace (Gmail + Calendar), brief diario híbrido `/brief` bajo modelo **BYO (*Bring Your Own Credentials*)** y compuerta de aprobación **human-in-the-loop**.
 
 Política de privacidad para consentimiento OAuth: [PRIVACY.md](PRIVACY.md).
 
@@ -38,6 +38,10 @@ Incluido:
   - Defensa anti-prompt-injection: datos externos envueltos en `<external_untrusted_data nonce="...">...</external_untrusted_data>` con escape insensible a mayúsculas, y *taint tracking* persistente por sesión (hasta `/reset`).
   - Degradación limpia en `chat_cli.py` cuando `WORKSPACE_ENABLED=false` o falta el archivo OAuth, y banner crudo completo reutilizado en `[s/N]` y OTP.
   - Política de privacidad en [PRIVACY.md](PRIVACY.md) y pruebas offline en `tests/test_google_workspace.py`.
+- **Sprint 5B**:
+  - Comando `/brief` de solo lectura con rúbrica de prioridades híbrida BYO (`config/priorities.example.yaml` versionado; `config/priorities.yaml` ignorado en `.gitignore` con fallback automático al ejemplo).
+  - Esquema Pydantic reutilizable `BriefReport` y motor `BriefEngine` en `src/core/brief.py` (listo para futura GUI en Sprint 6A): recordatorios vencidos y próximos de SQLite, agenda hoy/mañana/próximos dentro de la ventana móvil `lookahead_hours` (72 h por defecto) en zona horaria explícita (`zoneinfo` + `tzdata`), clasificación determinista (`urgent` > `actionable` / ruido promovido por evento próximo > `noise`), presupuesto estricto `budget.max_full_reads`, detección matemática de conflictos horarios (`conflicts`), compactado de eventos repetidos en terminal y síntesis acotada con `gemini-4-hydrogen` (nunca `gemini-4-neon`).
+  - Al ejecutar `/brief`, la sesión queda marcada como `tainted` hasta `/reset` sin ejecutar escrituras ni envíos automáticamente; pruebas offline en `tests/test_brief.py`.
 
 Fuera de alcance por ahora:
 - Telefonía real (Twilio / SIP).
@@ -49,13 +53,16 @@ Fuera de alcance por ahora:
 .env.example             # Plantilla de variables (.env, Gemini, navegador y Workspace)
 PRIVACY.md               # Política de privacidad (BYO / pantalla OAuth Google Cloud)
 config/
-  identity.yaml          # Nombre, alias y locale (fuente única de identidad)
-  policies.yaml          # Políticas de TTL, intentos, canales y confianza STT
-  openjarvis.yaml        # Referencia fijada (pin), sandbox y high_impact_tools
+  identity.yaml            # Nombre, alias y locale (fuente única de identidad)
+  policies.yaml            # Políticas de TTL, intentos, canales y confianza STT
+  openjarvis.yaml          # Referencia fijada (pin), sandbox y high_impact_tools
+  priorities.example.yaml  # Plantilla genérica BYO de prioridades para /brief
 docs/
-  openjarvis_pin.md      # Política de fijación y aislamiento de OpenJarvis
+  openjarvis_pin.md        # Política de fijación y aislamiento de OpenJarvis
 src/
-  config_loader.py       # Carga y validación YAML con Pydantic v2
+  config_loader.py         # Carga y validación YAML con Pydantic v2
+  core/
+    brief.py               # BriefReport, BriefEngine híbrido y formateador /brief
   adapters/
     openjarvis_runner.py     # ViernesRunner, motor sandbox y hook OpenJarvis aislado
     local_engine.py          # LocalDesktopEngine (navegador, captura mss, shell_exec, memoria)
@@ -80,6 +87,7 @@ tests/
   test_gemini_agent.py      # Pruebas offline de ViernesAgent, /deep y seguridad OTP
   test_memory_store.py      # Pruebas offline de SQLite, zona horaria, perfil y memoria
   test_google_workspace.py  # Pruebas offline de Gmail, Calendar, OAuth, Composite y taint
+  test_brief.py             # Pruebas offline de /brief, rúbrica híbrida, conflictos y budget
 pyproject.toml           # Configuración mínima de pytest (pythonpath = ["."])
 ```
 
@@ -90,7 +98,7 @@ Python 3.11+.
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install pydantic PyYAML pytest google-genai python-dotenv mss google-api-python-client google-auth-oauthlib google-auth-httplib2
+pip install pydantic PyYAML pytest google-genai python-dotenv mss google-api-python-client google-auth-oauthlib google-auth-httplib2 tzdata
 Copy-Item .env.example .env
 # Edita .env y coloca tu GEMINI_API_KEY real (.env está ignorado en .gitignore)
 ```
@@ -118,7 +126,7 @@ Cada usuario debe crear su **propio proyecto en Google Cloud** (nunca compartas 
 
 ## Seguridad y modelo BYO (repositorio público)
 
-- **Archivos que JAMÁS deben subirse a Git** (protegidos en `.gitignore`): `.env`, `.env.*` (solo `.env.example` está versionado), `secrets/`, `client_secret*.json`, `credentials*.json`, `token*.json`, `data/`, `logs/` y `.sandbox/`.
+- **Archivos que JAMÁS deben subirse a Git** (protegidos en `.gitignore`): `.env`, `.env.*` (solo `.env.example` está versionado), `secrets/`, `client_secret*.json`, `credentials*.json`, `token*.json`, `config/priorities.yaml` (solo `config/priorities.example.yaml` está versionado), `data/`, `logs/` y `.sandbox/`.
 - **Tokens fuera de SQLite y logs**: los tokens OAuth viven únicamente en `GOOGLE_TOKEN_PATH`; jamás se escriben en `data/viernes_memory.db` ni en `logs/audit.jsonl`.
 - **Riesgo de `shell=True` en `shell_exec` y mitigación**: `LocalDesktopEngine.shell_exec` usa `subprocess.run(..., shell=True, timeout=15)` para soportar comandos y built-ins de terminal de Windows (como `dir` o `python --version`), lo cual conlleva riesgo inherente de inyección si se ejecutara sin control. Como mitigación:
   1. `shell_exec` está fijada como herramienta de alto impacto en `config/openjarvis.yaml` y solo puede ejecutarse pasando por `ViernesRunner` + `ApprovalVerifier`.
@@ -141,7 +149,7 @@ python -m src.runner_demo
 python -m src.main
 ```
 
-En `src.chat_cli` puedes usar `/deep <mensaje>` para activar `GEMINI_DEEP_MODEL` (`gemini-4-neon`) únicamente en ese turno aislado sin arrastrar el historial normal, `/done <id>` para completar un recordatorio, `/del <id>` para eliminar un recordatorio permanentemente, `/forget <id>` para borrar un recuerdo, `/reset` para reiniciar el contexto (y limpiar el *taint tracking* de sesión) y `/exit` para salir. Opcionalmente configura `BROWSER_PATH` y `BROWSER_PROFILE` en `.env` para abrir URLs en un navegador/perfil concreto (p. ej. Brave). Todas las CLIs leen la identidad exclusivamente desde `config/identity.yaml` y registran cada evento en `logs/audit.jsonl`. Consulta [docs/openjarvis_pin.md](docs/openjarvis_pin.md) para el procedimiento de fijación de `open-jarvis/OpenJarvis`.
+En `src.chat_cli` puedes usar `/brief` para generar tu resumen diario priorizado (solo lectura; marca la sesión como *tainted* hasta `/reset`), `/deep <mensaje>` para activar `GEMINI_DEEP_MODEL` (`gemini-4-neon`) únicamente en ese turno aislado sin arrastrar el historial normal, `/done <id>` para completar un recordatorio, `/del <id>` para eliminar un recordatorio permanentemente, `/forget <id>` para borrar un recuerdo, `/reset` para reiniciar el contexto (y limpiar el *taint tracking* de sesión) y `/exit` para salir. Para personalizar tu rúbrica de `/brief`, copia `config/priorities.example.yaml` a `config/priorities.yaml` (ignorado en `.gitignore`). Opcionalmente configura `BROWSER_PATH` y `BROWSER_PROFILE` en `.env` para abrir URLs en un navegador/perfil concreto (p. ej. Brave). Todas las CLIs leen la identidad exclusivamente desde `config/identity.yaml` y registran cada evento en `logs/audit.jsonl`. Consulta [docs/openjarvis_pin.md](docs/openjarvis_pin.md) para el procedimiento de fijación de `open-jarvis/OpenJarvis`.
 
 ## Cómo ejecutar las pruebas
 

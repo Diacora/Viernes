@@ -17,3 +17,4 @@ secrets/
 client_secret*.json
 credentials*.json
 token*.json
+config/priorities.yaml

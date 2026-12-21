@@ -687,16 +687,54 @@ class ViernesAgent:
         self.system_instruction = build_system_instruction(identity)
         self._previous_interaction_id: str | None = None
         self._session_tainted_by_external_data: bool = False
+        self._last_brief_snapshot: dict[str, Any] | None = None
 
     @property
     def is_session_tainted(self) -> bool:
         """Return True once external untrusted data has entered the active session."""
         return self._session_tainted_by_external_data
 
+    def mark_session_tainted(self) -> None:
+        """Explicitly mark the active session as tainted until reset_conversation()."""
+        self._session_tainted_by_external_data = True
+
+    def register_brief_report(self, report: Any) -> None:
+        """Mark session tainted after /brief and store a bounded read-only reference snapshot."""
+        self._session_tainted_by_external_data = True
+        self._last_brief_snapshot = {
+            "generated_at": str(getattr(report, "generated_at", "")),
+            "urgent": [
+                {"message_id": item.message_id, "subject": item.subject, "sender": item.sender}
+                for item in getattr(report, "urgent", [])[:5]
+            ],
+            "actionable": [
+                {"message_id": item.message_id, "subject": item.subject, "sender": item.sender}
+                for item in getattr(report, "actionable", [])[:5]
+            ],
+            "overdue_reminders": [
+                {"reminder_id": rem.reminder_id, "title": rem.title}
+                for rem in getattr(report, "overdue_reminders", [])[:5]
+            ],
+            "upcoming_reminders": [
+                {"reminder_id": rem.reminder_id, "title": rem.title, "due_at_local": rem.due_at_local}
+                for rem in getattr(report, "upcoming_reminders", [])[:5]
+            ],
+            "suggested_actions": [
+                {
+                    "index": act.index,
+                    "text": act.text,
+                    "action_type": act.action_type,
+                    "target_id": act.target_id,
+                }
+                for act in getattr(report, "suggested_actions", [])[:6]
+            ],
+        }
+
     def reset_conversation(self) -> None:
-        """Clear server-side interaction chain and reset session external-data taint."""
+        """Clear server-side interaction chain, brief snapshot, and session external-data taint."""
         self._previous_interaction_id = None
         self._session_tainted_by_external_data = False
+        self._last_brief_snapshot = None
 
     def _current_local_and_utc(self) -> tuple[datetime, datetime]:
         now = self._clock()
@@ -711,66 +749,68 @@ class ViernesAgent:
         return now_local, now_local.astimezone(timezone.utc)
 
     def _build_turn_system_instruction(self, user_text: str) -> str:
-        """Append delimited non-executable stored memory/reminder data when memory_store is active."""
-        if self.memory_store is None:
-            return self.system_instruction
+        """Append delimited non-executable stored memory/reminder data and optional brief ref."""
+        parts = [self.system_instruction]
 
-        now_local, now_utc = self._current_local_and_utc()
+        if self.memory_store is not None:
+            now_local, now_utc = self._current_local_and_utc()
 
-        selected_memories: list[dict[str, Any]] = []
-        seen_ids: set[int] = set()
+            selected_memories: list[dict[str, Any]] = []
+            seen_ids: set[int] = set()
 
-        keywords = _WORD_TOKEN_RE.findall(user_text)[:3]
-        for token in keywords:
-            for item in self.memory_store.recall(query=token, limit=2):
-                item_id = int(item["id"])
-                if item_id not in seen_ids:
-                    seen_ids.add(item_id)
-                    selected_memories.append(item)
-                if len(selected_memories) >= self.max_context_memories:
-                    break
-            if len(selected_memories) >= self.max_context_memories:
-                break
-
-        if len(selected_memories) < self.max_context_memories:
-            for item in self.memory_store.recall(limit=self.max_context_memories):
-                item_id = int(item["id"])
-                if item_id not in seen_ids:
-                    seen_ids.add(item_id)
-                    selected_memories.append(item)
+            keywords = _WORD_TOKEN_RE.findall(user_text)[:3]
+            for token in keywords:
+                for item in self.memory_store.recall(query=token, limit=2):
+                    item_id = int(item["id"])
+                    if item_id not in seen_ids:
+                        seen_ids.add(item_id)
+                        selected_memories.append(item)
+                    if len(selected_memories) >= self.max_context_memories:
+                        break
                 if len(selected_memories) >= self.max_context_memories:
                     break
 
-        reminders = self.memory_store.list_due_or_today_reminders(
-            now=now_local,
-            tz=now_local.tzinfo,
-        )[: self.max_context_reminders]
+            if len(selected_memories) < self.max_context_memories:
+                for item in self.memory_store.recall(limit=self.max_context_memories):
+                    item_id = int(item["id"])
+                    if item_id not in seen_ids:
+                        seen_ids.add(item_id)
+                        selected_memories.append(item)
+                    if len(selected_memories) >= self.max_context_memories:
+                        break
 
-        lines = [
-            f"current_time_local: {now_local.isoformat(timespec='seconds')}",
-            f"current_time_utc: {now_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}",
-        ]
-        if selected_memories:
-            lines.append("memories:")
-            for item in selected_memories:
-                cat = _escape_context_data(str(item["category"]))
-                content = _escape_context_data(str(item["content"]))
-                lines.append(f"- (#{item['id']}) [{cat}] {content}")
-        if reminders:
-            lines.append("due_or_today_reminders:")
-            for rem in reminders:
-                title = _escape_context_data(str(rem["title"]))
-                rec = f" | recurrence={rem['recurrence']}" if rem.get("recurrence") else ""
-                lines.append(f"- (#{rem['id']}) {title} | due_at_utc={rem['due_at_utc']}{rec}")
+            reminders = self.memory_store.list_due_or_today_reminders(
+                now=now_local,
+                tz=now_local.tzinfo,
+            )[: self.max_context_reminders]
 
-        body = "\n".join(lines)
-        if len(body) > MAX_STORED_CONTEXT_CHARS:
-            body = f"{body[:MAX_STORED_CONTEXT_CHARS]}..."
+            lines = [
+                f"current_time_local: {now_local.isoformat(timespec='seconds')}",
+                f"current_time_utc: {now_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}",
+            ]
+            if selected_memories:
+                lines.append("memories:")
+                for item in selected_memories:
+                    cat = _escape_context_data(str(item["category"]))
+                    content = _escape_context_data(str(item["content"]))
+                    lines.append(f"- (#{item['id']}) [{cat}] {content}")
+            if reminders:
+                lines.append("due_or_today_reminders:")
+                for rem in reminders:
+                    title = _escape_context_data(str(rem["title"]))
+                    rec = f" | recurrence={rem['recurrence']}" if rem.get("recurrence") else ""
+                    lines.append(f"- (#{rem['id']}) {title} | due_at_utc={rem['due_at_utc']}{rec}")
 
-        return (
-            f"{self.system_instruction}\n\n"
-            f"<stored_context_data>\n{body}\n</stored_context_data>"
-        )
+            body = "\n".join(lines)
+            if len(body) > MAX_STORED_CONTEXT_CHARS:
+                body = f"{body[:MAX_STORED_CONTEXT_CHARS]}..."
+
+            parts.append(f"<stored_context_data>\n{body}\n</stored_context_data>")
+
+        if self._last_brief_snapshot is not None:
+            parts.append(_wrap_external_untrusted_data({"last_brief": self._last_brief_snapshot}))
+
+        return "\n\n".join(parts)
 
     def _local_confirm_reason(self, tool_call: ToolCall) -> str | None:
         """Return Nivel 2 confirmation reason if local [s/N] confirmation is required."""

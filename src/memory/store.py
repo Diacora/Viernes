@@ -5,7 +5,7 @@ import re
 import sqlite3
 import threading
 from collections.abc import Callable, Iterator
-from datetime import datetime, timezone, tzinfo
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any
 
@@ -412,6 +412,37 @@ class MemoryStore:
                 ORDER BY due_at_utc ASC, id ASC
                 """,
                 (cutoff_str,),
+            ).fetchall()
+        return [_row_to_reminder(row) for row in rows]
+
+    def list_upcoming_reminders(
+        self,
+        now_utc: datetime | str | None = None,
+        *,
+        hours: int = 72,
+    ) -> list[dict[str, Any]]:
+        """Return pending reminders strictly in the future within (now_utc, now_utc + hours]."""
+        if isinstance(hours, bool) or not isinstance(hours, int) or hours <= 0:
+            raise ValueError("hours must be a positive integer.")
+
+        start_dt = (
+            _parse_utc_timestamp(now_utc, local_tz=self._local_tz)
+            if now_utc is not None
+            else self._now_utc()
+        )
+        end_dt = start_dt + timedelta(hours=hours)
+        start_str = _format_utc(start_dt)
+        end_str = _format_utc(end_dt)
+
+        with self._lock, self._connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, title, due_at_utc, recurrence, status, created_at_utc
+                FROM reminders
+                WHERE status = 'pending' AND due_at_utc > ? AND due_at_utc <= ?
+                ORDER BY due_at_utc ASC, id ASC
+                """,
+                (start_str, end_str),
             ).fetchall()
         return [_row_to_reminder(row) for row in rows]
 

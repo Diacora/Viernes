@@ -1,0 +1,91 @@
+# Plantilla genérica de prioridades BYO (copia a config/priorities.yaml para personalizar).
+# config/priorities.yaml está ignorado en .gitignore para nunca filtrar datos personales.
+
+timezone: "UTC"  # Reemplaza con tu zona IANA (ej. "America/Mexico_City", "America/Tijuana", "Europe/Madrid")
+
+budget:
+  max_unread_emails: 20
+  max_full_reads: 5
+  lookahead_hours: 72
+
+gmail:
+  search_query: "is:unread newer_than:7d"
+
+rules:
+  urgent_senders: []
+  urgent_domains: []
+  urgent_keywords:
+    - "alerta de seguridad"
+    - "security alert"
+    - "inicio de sesión"
+    - "unusual sign-in"
+    - "verificación requerida"
+    - "acción requerida"
+    - "action required"
+    - "pago rechazado"
+    - "payment failed"
+    - "cuenta suspendida"
+    - "factura vencida"
+    - "urgente"
+    - "urgent"
+
+  actionable_senders: []
+  actionable_domains: []
+  actionable_keywords:
+    - "reunión"
+    - "meeting"
+    - "entrevista"
+    - "interview"
+    - "invitación"
+    - "cita"
+    - "deadline"
+    - "fecha límite"
+    - "entrega"
+    - "confirmar asistencia"
+    - "por favor responde"
+    - "please reply"
+    - "factura"
+    - "invoice"
+
+  noise_senders:
+    - "noreply@"
+    - "no-reply@"
+    - "donotreply@"
+    - "notifications@"
+    - "newsletter@"
+    - "digest@"
+    - "marketing@"
+    - "promo@"
+    - "updates@"
+
+  noise_domains:
+    - "newsletters.example"
+    - "promotions.example"
+
+  noise_keywords:
+    - "unsubscribe"
+    - "darse de baja"
+    - "digest"
+    - "resumen semanal"
+    - "weekly digest"
+    - "oferta"
+    - "descuento"
+    - "promoción"
+    - "boletín"
+
+  event_promotion_keywords:
+    - "mañana"
+    - "tomorrow"
+    - "hoy"
+    - "today"
+    - "webinar"
+    - "evento"
+    - "event"
+    - "sesión en vivo"
+    - "live session"
+    - "conferencia"
+    - "recordatorio"
+    - "reminder"
+    - "tu cita"
+    - "starts at"
+    - "comienza a las"
