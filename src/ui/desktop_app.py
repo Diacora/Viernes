@@ -2,29 +2,21 @@ from __future__ import annotations
 
 import argparse
 import difflib
-import math
 import sys
 from collections.abc import Sequence
-from dataclasses import dataclass
 from typing import Any
 
-from PySide6.QtCore import QObject, QPoint, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import (
     QAction,
     QCloseEvent,
     QColor,
     QGuiApplication,
-    QHideEvent,
     QIcon,
-    QLinearGradient,
-    QMouseEvent,
     QPainter,
-    QPainterPath,
-    QPaintEvent,
     QPen,
     QPixmap,
     QRadialGradient,
-    QShowEvent,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -53,66 +45,22 @@ from src.core.runtime import (
     RuntimeState,
 )
 from src.ui.brief_view import BriefReportWidget
-from src.ui.hotkey import DEFAULT_HOTKEY_LABEL, GlobalHotkeyManager
+from src.ui.hotkey import (
+    DEFAULT_HOTKEY_LABEL,
+    DEFAULT_HOTKEY_MODIFIERS,
+    DEFAULT_VOICE_HOTKEY_ID,
+    DEFAULT_VOICE_HOTKEY_LABEL,
+    DEFAULT_VOICE_HOTKEY_VK,
+    GlobalHotkeyManager,
+)
+from src.ui.orb_widget import ORB_STATE_PRESETS, OrganicOrbWidget
+from src.voice.audio_io import VoiceSessionController, VoiceStateName, create_qt_audio_backends
+from src.voice.interfaces import AudioLevelFrame
+from src.voice.stt import GeminiAudioSTTProvider
+from src.voice.tts import FallbackTTSProvider
 
-@dataclass(frozen=True)
-class _OrbStyle:
-    core_center: str
-    core_mid: str
-    accent_ring: str
-    human_label: str
-    pulse_speed: float
-    orbit_speed: float
-    core_intensity: float
-
-
-_STATE_STYLE: dict[RuntimeState, _OrbStyle] = {
-    RuntimeState.IDLE: _OrbStyle(
-        core_center="#67e8f9",
-        core_mid="#0891b2",
-        accent_ring="#38bdf8",
-        human_label="Listo",
-        pulse_speed=0.055,
-        orbit_speed=0.55,
-        core_intensity=0.60,
-    ),
-    RuntimeState.THINKING: _OrbStyle(
-        core_center="#a5f3fc",
-        core_mid="#2563eb",
-        accent_ring="#67e8f9",
-        human_label="Procesando...",
-        pulse_speed=0.21,
-        orbit_speed=2.45,
-        core_intensity=0.95,
-    ),
-    RuntimeState.AWAITING_CONFIRM: _OrbStyle(
-        core_center="#fde68a",
-        core_mid="#d97706",
-        accent_ring="#f59e0b",
-        human_label="Confirmación (Nivel 2)",
-        pulse_speed=0.14,
-        orbit_speed=1.45,
-        core_intensity=0.88,
-    ),
-    RuntimeState.AWAITING_OTP: _OrbStyle(
-        core_center="#fda4af",
-        core_mid="#e11d48",
-        accent_ring="#fb7185",
-        human_label="OTP requerido (Nivel 3)",
-        pulse_speed=0.20,
-        orbit_speed=2.15,
-        core_intensity=0.94,
-    ),
-    RuntimeState.ERROR: _OrbStyle(
-        core_center="#fca5a5",
-        core_mid="#7f1d1d",
-        accent_ring="#b91c1c",
-        human_label="Error",
-        pulse_speed=0.045,
-        orbit_speed=0.30,
-        core_intensity=0.52,
-    ),
-}
+# Backwards-compatible alias for the floating orb widget
+FloatingBubbleWidget = OrganicOrbWidget
 
 KNOWN_CARD_SLASH_COMMANDS: tuple[str, ...] = (
     "/brief",
@@ -126,6 +74,12 @@ KNOWN_CARD_SLASH_COMMANDS: tuple[str, ...] = (
 _ALL_RECOGNIZED_SLASH_COMMANDS: frozenset[str] = frozenset(
     (*KNOWN_CARD_SLASH_COMMANDS, "/exit", "/quit")
 )
+
+_VOICE_STATE_MAP: dict[VoiceStateName, RuntimeState] = {
+    "idle": RuntimeState.IDLE,
+    "listening": RuntimeState.LISTENING,
+    "speaking": RuntimeState.SPEAKING,
+}
 
 _CARD_STYLESHEET = """
 QWidget#expandableCard {
@@ -194,6 +148,14 @@ QPushButton#primaryButton {
 }
 QPushButton#primaryButton:hover {
     background-color: #0369a1;
+}
+QPushButton#voiceButton {
+    background-color: #0f766e;
+    border-color: #2dd4bf;
+    color: #f0fdfa;
+}
+QPushButton#voiceButton:hover {
+    background-color: #115e59;
 }
 QPushButton#approveButton {
     background-color: #15803d;
@@ -290,7 +252,7 @@ def parse_desktop_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments for the floating desktop UI."""
     parser = argparse.ArgumentParser(
         prog="python -m src.ui.desktop_app",
-        description="Interfaz flotante local con burbuja, tarjeta expandible y bandeja del sistema.",
+        description="Interfaz flotante local con orbe reactivo, tarjeta expandible y voz push-to-talk.",
     )
     parser.add_argument(
         "--hidden",
@@ -341,25 +303,24 @@ def _build_tray_icon() -> QIcon:
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-    # Minimalist dark crystal sphere + cool cyan core (matches the floating orb)
-    body_grad = QRadialGradient(26, 22, 30)
-    body_grad.setColorAt(0.0, QColor(24, 38, 60, 235))
-    body_grad.setColorAt(0.65, QColor(10, 17, 30, 245))
-    body_grad.setColorAt(1.0, QColor(4, 8, 16, 255))
-    painter.setBrush(body_grad)
+    halo = QRadialGradient(32, 32, 28)
+    halo.setColorAt(0.0, QColor(14, 24, 44, 240))
+    halo.setColorAt(0.65, QColor(12, 20, 36, 235))
+    halo.setColorAt(1.0, QColor(24, 178, 214, 0))
+    painter.setBrush(halo)
     painter.setPen(Qt.PenStyle.NoPen)
-    painter.drawEllipse(8, 8, 48, 48)
+    painter.drawEllipse(6, 6, 52, 52)
 
-    core_grad = QRadialGradient(32, 32, 18)
-    core_grad.setColorAt(0.0, QColor(103, 232, 249, 230))
-    core_grad.setColorAt(0.5, QColor(8, 145, 178, 120))
-    core_grad.setColorAt(1.0, QColor(8, 145, 178, 0))
-    painter.setBrush(core_grad)
-    painter.drawEllipse(14, 14, 36, 36)
+    core = QRadialGradient(32, 32, 20)
+    core.setColorAt(0.0, QColor(215, 252, 255, 245))
+    core.setColorAt(0.45, QColor(34, 211, 238, 175))
+    core.setColorAt(1.0, QColor(56, 78, 178, 0))
+    painter.setBrush(core)
+    painter.drawEllipse(12, 12, 40, 40)
 
     painter.setBrush(Qt.BrushStyle.NoBrush)
-    painter.setPen(QPen(QColor(125, 211, 252, 130), 1.6))
-    painter.drawEllipse(8, 8, 48, 48)
+    painter.setPen(QPen(QColor(103, 232, 249, 130), 1.4))
+    painter.drawEllipse(11, 11, 42, 42)
     painter.end()
     return QIcon(pixmap)
 
@@ -396,299 +357,12 @@ class RuntimeQtBridge(QObject):
         self._unsubscribe()
 
 
-class FloatingBubbleWidget(QWidget):
-    """Minimalist dark-crystal floating orb painted with QPainter (no text/monogram)."""
-
-    clicked = Signal()
-
-    def __init__(self, identity: IdentityConfig, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.identity = identity
-        self._state: RuntimeState = RuntimeState.IDLE
-        self._tainted: bool = False
-        self._phase: float = 0.0
-        self._orbit_cw: float = 18.0
-        self._orbit_ccw: float = 140.0
-        self._drag_origin_global: QPoint | None = None
-        self._window_origin: QPoint | None = None
-        self._dragging: bool = False
-
-        self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool
-        )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setFixedSize(84, 84)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._update_tooltip()
-
-        self._pulse_timer = QTimer(self)
-        self._pulse_timer.setInterval(50)
-        self._pulse_timer.timeout.connect(self._advance_pulse)
-
-        self.place_bottom_right()
-
-    @property
-    def runtime_state(self) -> RuntimeState:
-        return self._state
-
-    @property
-    def is_tainted(self) -> bool:
-        return self._tainted
-
-    def place_bottom_right(self, margin: int = 24) -> None:
-        screen = QGuiApplication.primaryScreen()
-        if screen is None:
-            return
-        geom = screen.availableGeometry()
-        x = geom.right() - self.width() - margin
-        y = geom.bottom() - self.height() - margin
-        self.move(max(geom.left(), x), max(geom.top(), y))
-
-    def _sync_animation_cadence(self) -> None:
-        interval = 50 if self._state in {RuntimeState.IDLE, RuntimeState.ERROR} else 33
-        if self._pulse_timer.interval() != interval:
-            self._pulse_timer.setInterval(interval)
-        if self.isVisible():
-            if not self._pulse_timer.isActive():
-                self._pulse_timer.start()
-        elif self._pulse_timer.isActive():
-            self._pulse_timer.stop()
-
-    def set_runtime_state(self, state: RuntimeState, *, tainted: bool | None = None) -> None:
-        self._state = state
-        if tainted is not None:
-            self._tainted = bool(tainted)
-        self._update_tooltip()
-        self._sync_animation_cadence()
-        self.update()
-
-    def set_tainted(self, tainted: bool) -> None:
-        self._tainted = bool(tainted)
-        self._update_tooltip()
-        self.update()
-
-    def stop_animation(self) -> None:
-        self._pulse_timer.stop()
-
-    def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
-        super().showEvent(event)
-        self._sync_animation_cadence()
-
-    def hideEvent(self, event: QHideEvent) -> None:  # noqa: N802
-        super().hideEvent(event)
-        self._pulse_timer.stop()
-
-    def _update_tooltip(self) -> None:
-        style = _STATE_STYLE[self._state]
-        taint_note = " | datos externos (tainted)" if self._tainted else ""
-        self.setToolTip(f"{self.identity.name} — {style.human_label}{taint_note}")
-
-    def _advance_pulse(self) -> None:
-        style = _STATE_STYLE[self._state]
-        self._phase = (self._phase + style.pulse_speed) % (2.0 * math.pi)
-        self._orbit_cw = (self._orbit_cw + style.orbit_speed) % 360.0
-        self._orbit_ccw = (self._orbit_ccw - style.orbit_speed * 0.72) % 360.0
-        self.update()
-
-    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
-        del event
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-        style = _STATE_STYLE[self._state]
-        pulse = (math.sin(self._phase) + 1.0) * 0.5  # 0.0 .. 1.0
-
-        cx = self.width() / 2.0
-        cy = self.height() / 2.0
-        orb_radius = 23.5
-
-        core_center_color = QColor(style.core_center)
-        core_mid_color = QColor(style.core_mid)
-        accent_color = QColor(style.accent_ring)
-
-        # 1. Soft dark ambient halo behind the lens for contrast on any wallpaper
-        ambient = QRadialGradient(cx, cy, orb_radius + 14.0)
-        ambient.setColorAt(0.0, QColor(4, 10, 20, 95))
-        ambient.setColorAt(0.65, QColor(accent_color.red(), accent_color.green(), accent_color.blue(), int(22 + pulse * 24)))
-        ambient.setColorAt(1.0, QColor(0, 0, 0, 0))
-        painter.setBrush(ambient)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawEllipse(
-            QRectF(cx - orb_radius - 14.0, cy - orb_radius - 14.0, (orb_radius + 14.0) * 2.0, (orb_radius + 14.0) * 2.0)
-        )
-
-        # 2. Two ultra-thin orbital arc rings counter-rotating smoothly
-        inner_r = orb_radius + 4.2
-        inner_rect = QRectF(cx - inner_r, cy - inner_r, inner_r * 2.0, inner_r * 2.0)
-        inner_arc_color = QColor(accent_color)
-        inner_arc_color.setAlpha(int(95 + pulse * 95 * style.core_intensity))
-        inner_pen = QPen(inner_arc_color, 1.05)
-        inner_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(inner_pen)
-        painter.drawArc(inner_rect, int(-self._orbit_cw * 16), int(88 * 16))
-        painter.drawArc(inner_rect, int((-self._orbit_cw + 180.0) * 16), int(72 * 16))
-
-        outer_r = orb_radius + 8.0
-        outer_rect = QRectF(cx - outer_r, cy - outer_r, outer_r * 2.0, outer_r * 2.0)
-        outer_arc_color = QColor(core_center_color)
-        outer_arc_color.setAlpha(int(58 + pulse * 62 * style.core_intensity))
-        outer_pen = QPen(outer_arc_color, 0.85)
-        outer_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        painter.setPen(outer_pen)
-        painter.drawArc(outer_rect, int(-self._orbit_ccw * 16), int(64 * 16))
-        painter.drawArc(outer_rect, int((-self._orbit_ccw + 180.0) * 16), int(56 * 16))
-
-        # 3. Integrated tainted micro-arc halo on the outer ring (no stuck-on dot)
-        if self._tainted:
-            taint_r = orb_radius + 11.4
-            taint_rect = QRectF(cx - taint_r, cy - taint_r, taint_r * 2.0, taint_r * 2.0)
-            taint_pen = QPen(QColor(245, 158, 11, int(140 + pulse * 55)), 1.15)
-            taint_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            painter.setPen(taint_pen)
-            base_angle = self._orbit_ccw * 0.4
-            for idx in range(6):
-                start_deg = base_angle + idx * 60.0
-                painter.drawArc(taint_rect, int(start_deg * 16), int(20 * 16))
-
-        # 4. Translucent dark crystal/lens interior clipped cleanly to the orb
-        orb_rect = QRectF(cx - orb_radius, cy - orb_radius, orb_radius * 2.0, orb_radius * 2.0)
-        clip_path = QPainterPath()
-        clip_path.addEllipse(orb_rect)
-        painter.save()
-        painter.setClipPath(clip_path)
-
-        glass_bg = QRadialGradient(cx - 4.0, cy - 5.0, orb_radius * 1.25)
-        glass_bg.setColorAt(0.0, QColor(24, 36, 56, 208))
-        glass_bg.setColorAt(0.55, QColor(11, 18, 32, 232))
-        glass_bg.setColorAt(1.0, QColor(5, 9, 18, 246))
-        painter.setBrush(glass_bg)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawEllipse(orb_rect)
-
-        # Breathing luminous core inside the smoked crystal
-        core_radius = orb_radius * (0.58 + 0.20 * pulse * style.core_intensity)
-        core_grad = QRadialGradient(cx, cy + 1.5, core_radius)
-        c0 = QColor(core_center_color)
-        c0.setAlpha(int((120 + 110 * pulse) * style.core_intensity))
-        c1 = QColor(core_mid_color)
-        c1.setAlpha(int((70 + 75 * pulse) * style.core_intensity))
-        c2 = QColor(core_mid_color)
-        c2.setAlpha(0)
-        core_grad.setColorAt(0.0, c0)
-        core_grad.setColorAt(0.48, c1)
-        core_grad.setColorAt(1.0, c2)
-        painter.setBrush(core_grad)
-        painter.drawEllipse(
-            QRectF(cx - core_radius, cy + 1.5 - core_radius, core_radius * 2.0, core_radius * 2.0)
-        )
-
-        # Subtle curved upper specular reflection (soft optical sheen, no harsh white dot)
-        spec_rect = QRectF(
-            cx - orb_radius * 0.78,
-            cy - orb_radius * 0.94,
-            orb_radius * 1.56,
-            orb_radius * 0.96,
-        )
-        spec_grad = QLinearGradient(spec_rect.left(), spec_rect.top(), spec_rect.left(), spec_rect.bottom())
-        spec_grad.setColorAt(0.0, QColor(255, 255, 255, 52))
-        spec_grad.setColorAt(0.55, QColor(220, 238, 255, 16))
-        spec_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
-        painter.setBrush(spec_grad)
-        painter.drawEllipse(spec_rect)
-
-        # Delicate upper-left curved lens rim highlight
-        bevel_r = orb_radius - 2.0
-        bevel_rect = QRectF(cx - bevel_r, cy - bevel_r, bevel_r * 2.0, bevel_r * 2.0)
-        bevel_pen = QPen(QColor(255, 255, 255, 42), 1.1)
-        bevel_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(bevel_pen)
-        painter.drawArc(bevel_rect, int(72 * 16), int(76 * 16))
-
-        painter.restore()
-
-        # 5. Diffused Fresnel rim (layered ultra-thin translucent strokes, no opaque white border)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        fresnel_layers: list[tuple[float, float, QColor]] = [
-            (
-                orb_radius - 0.7,
-                0.85,
-                QColor(215, 236, 255, 44),
-            ),
-            (
-                orb_radius + 0.15,
-                1.05,
-                QColor(
-                    accent_color.red(),
-                    accent_color.green(),
-                    accent_color.blue(),
-                    int(48 + pulse * 36),
-                ),
-            ),
-            (
-                orb_radius + 1.05,
-                1.5,
-                QColor(
-                    accent_color.red(),
-                    accent_color.green(),
-                    accent_color.blue(),
-                    int(20 + pulse * 18),
-                ),
-            ),
-        ]
-        if self._tainted:
-            fresnel_layers.append((orb_radius + 0.45, 0.9, QColor(245, 158, 11, 56)))
-
-        for radius, width, color in fresnel_layers:
-            painter.setPen(QPen(color, width))
-            painter.drawEllipse(QRectF(cx - radius, cy - radius, radius * 2.0, radius * 2.0))
-
-        painter.end()
-
-    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._drag_origin_global = event.globalPosition().toPoint()
-            self._window_origin = self.frameGeometry().topLeft()
-            self._dragging = False
-            event.accept()
-            return
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        if (
-            self._drag_origin_global is not None
-            and self._window_origin is not None
-            and bool(event.buttons() & Qt.MouseButton.LeftButton)
-        ):
-            delta = event.globalPosition().toPoint() - self._drag_origin_global
-            if not self._dragging and delta.manhattanLength() >= 6:
-                self._dragging = True
-            if self._dragging:
-                self.move(self._window_origin + delta)
-            event.accept()
-            return
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton:
-            was_dragging = self._dragging
-            self._drag_origin_global = None
-            self._window_origin = None
-            self._dragging = False
-            if not was_dragging:
-                self.clicked.emit()
-            event.accept()
-            return
-        super().mouseReleaseEvent(event)
-
-
 class ExpandableCardWindow(QWidget):
-    """Expandable plain-text assistant card with Brief view and Level 2/3 approval panels."""
+    """Expandable plain-text assistant card with Brief view, voice controls, and Level 2/3 panels."""
 
     bubble_visibility_requested = Signal(str)
+    voice_action_requested = Signal()
+    mute_tts_changed = Signal(bool)
 
     def __init__(
         self,
@@ -707,8 +381,8 @@ class ExpandableCardWindow(QWidget):
         self.setObjectName("expandableCard")
         self.setWindowTitle(f"{identity.name} — Asistente Local")
         self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.WindowStaysOnTopHint)
-        self.resize(540, 660)
-        self.setMinimumSize(420, 480)
+        self.resize(550, 670)
+        self.setMinimumSize(430, 490)
         self.setStyleSheet(_CARD_STYLESHEET)
 
         root = QVBoxLayout(self)
@@ -724,7 +398,7 @@ class ExpandableCardWindow(QWidget):
             word_wrap=False,
         )
         self.state_badge = _make_plain_label(
-            _STATE_STYLE[RuntimeState.IDLE].human_label,
+            ORB_STATE_PRESETS[RuntimeState.IDLE].human_label,
             object_name="stateBadge",
             word_wrap=False,
         )
@@ -751,7 +425,7 @@ class ExpandableCardWindow(QWidget):
         self.chat_history.setObjectName("chatHistory")
         self.chat_history.setReadOnly(True)
         self.chat_history.setPlaceholderText(
-            f"Conversa con {identity.name} o usa /brief, /deep, /reset..."
+            f"Conversa con {identity.name} por texto o voz, o usa /brief, /deep, /bubble, /reset..."
         )
         chat_layout.addWidget(self.chat_history)
         self.tabs.addTab(chat_tab, "Chat")
@@ -847,11 +521,19 @@ class ExpandableCardWindow(QWidget):
         self.otp_panel.setVisible(False)
         root.addWidget(self.otp_panel)
 
-        # Action toolbar
+        # Action toolbar (including push-to-talk voice button & TTS Mute toggle)
         actions_row = QHBoxLayout()
         actions_row.setSpacing(6)
         self.deep_toggle = QCheckBox("/deep (1 turno)", self)
         self.deep_toggle.setObjectName("deepToggle")
+        self.mute_tts_toggle = QCheckBox("Silenciar voz", self)
+        self.mute_tts_toggle.setObjectName("muteTtsToggle")
+        self.mute_tts_toggle.toggled.connect(self.mute_tts_changed.emit)
+
+        self.voice_btn = QPushButton("Hablar", self)
+        self.voice_btn.setObjectName("voiceButton")
+        self.voice_btn.clicked.connect(self.voice_action_requested.emit)
+
         self.brief_btn = QPushButton("/brief", self)
         self.brief_btn.setObjectName("briefButton")
         self.reset_btn = QPushButton("/reset", self)
@@ -861,7 +543,9 @@ class ExpandableCardWindow(QWidget):
         self.reset_btn.clicked.connect(self._on_reset_session)
 
         actions_row.addWidget(self.deep_toggle)
+        actions_row.addWidget(self.mute_tts_toggle)
         actions_row.addStretch(1)
+        actions_row.addWidget(self.voice_btn)
         actions_row.addWidget(self.brief_btn)
         actions_row.addWidget(self.reset_btn)
         root.addLayout(actions_row)
@@ -912,6 +596,14 @@ class ExpandableCardWindow(QWidget):
         self.brief_widget.set_report(report)
         self.tabs.setCurrentWidget(self.brief_widget)
 
+    def _sync_voice_button_label(self, state: RuntimeState) -> None:
+        if state is RuntimeState.LISTENING:
+            self.voice_btn.setText("Enviar voz")
+        elif state is RuntimeState.SPEAKING:
+            self.voice_btn.setText("Detener voz")
+        else:
+            self.voice_btn.setText("Hablar")
+
     def show_approval_prompt(self, prompt: ApprovalPrompt) -> None:
         details_text = _format_prompt_details(prompt)
         if prompt.level == 2:
@@ -951,10 +643,17 @@ class ExpandableCardWindow(QWidget):
 
     def apply_runtime_event(self, event: RuntimeEvent) -> None:
         """Update all card controls strictly in PlainText from a RuntimeEvent."""
-        self.state_badge.setText(_STATE_STYLE[event.state].human_label)
+        self.state_badge.setText(ORB_STATE_PRESETS[event.state].human_label)
         self.tainted_badge.setVisible(bool(event.tainted))
+        self._sync_voice_button_label(event.state)
 
-        if event.event_type is RuntimeEventType.ASSISTANT_MESSAGE and event.text is not None:
+        if event.event_type is RuntimeEventType.AUDIO_LEVEL:
+            return
+        if event.event_type is RuntimeEventType.TRANSCRIPT and event.text is not None:
+            self.tabs.setCurrentIndex(0)
+            self.append_chat_line(f"Tú (voz)> {event.text}")
+            self.set_status_message("Transcripción de voz enviada.")
+        elif event.event_type is RuntimeEventType.ASSISTANT_MESSAGE and event.text is not None:
             self.append_chat_line(f"{self.identity.name}> {event.text}\n")
             self.set_status_message("Respuesta recibida.")
         elif event.event_type is RuntimeEventType.BRIEF_READY and event.brief_report is not None:
@@ -973,6 +672,9 @@ class ExpandableCardWindow(QWidget):
                 self.set_status_message(f"Aprobación resuelta: {reason}")
         elif event.event_type is RuntimeEventType.TAINT_CHANGED and event.text:
             self.set_status_message(event.text)
+        elif event.event_type is RuntimeEventType.VOICE_ERROR and event.error:
+            self.set_status_message(event.error)
+            self.append_chat_line(f"[Voz] {event.error}\n")
         elif event.event_type is RuntimeEventType.NOTICE and event.text:
             self.set_status_message(event.text)
             if event.metadata.get("action") in {
@@ -1107,7 +809,7 @@ class ExpandableCardWindow(QWidget):
 
 
 class DesktopController(QObject):
-    """Coordinates bubble, expandable card, tray icon, global hotkey, and runtime lifecycle."""
+    """Coordinates organic orb, expandable card, tray icon, global hotkeys, voice, and runtime."""
 
     def __init__(
         self,
@@ -1115,6 +817,9 @@ class DesktopController(QObject):
         runtime: AssistantRuntime,
         app: QApplication,
         hotkey_manager: GlobalHotkeyManager | None = None,
+        voice_hotkey_manager: GlobalHotkeyManager | None = None,
+        voice_controller: VoiceSessionController | None = None,
+        enable_voice: bool = True,
         enable_tray: bool = True,
         start_hidden: bool = False,
         parent: QObject | None = None,
@@ -1127,13 +832,16 @@ class DesktopController(QObject):
         self._cleaned_up = False
 
         self.bridge = RuntimeQtBridge(runtime, parent=self)
-        self.bubble = FloatingBubbleWidget(self.identity)
+        self.bubble = OrganicOrbWidget(self.identity)
         self.card = ExpandableCardWindow(identity=self.identity, runtime=runtime)
 
         self.bridge.event_received.connect(self._on_runtime_event)
         self.bubble.clicked.connect(self.toggle_card)
         self.card.bubble_visibility_requested.connect(self._handle_bubble_command)
+        self.card.voice_action_requested.connect(self.handle_voice_button)
+        self.card.mute_tts_changed.connect(self.set_voice_muted)
 
+        # Primary global hotkey: Ctrl+Alt+V (toggle card)
         self.hotkey_manager = (
             hotkey_manager
             if hotkey_manager is not None
@@ -1143,6 +851,34 @@ class DesktopController(QObject):
         self.hotkey_registered = self.hotkey_manager.register()
         self.hotkey_warning = self.hotkey_manager.last_warning
 
+        # Secondary global hotkey: Ctrl+Alt+Space (push-to-talk / barge-in)
+        self.voice_hotkey_manager: GlobalHotkeyManager | None = None
+        self.voice_hotkey_registered: bool = False
+        self.voice_hotkey_warning: str | None = None
+        if voice_hotkey_manager is not None:
+            self.voice_hotkey_manager = voice_hotkey_manager
+        elif enable_voice:
+            self.voice_hotkey_manager = GlobalHotkeyManager(
+                app=app,
+                hotkey_id=DEFAULT_VOICE_HOTKEY_ID,
+                modifiers=DEFAULT_HOTKEY_MODIFIERS,
+                vk=DEFAULT_VOICE_HOTKEY_VK,
+                shortcut_label=DEFAULT_VOICE_HOTKEY_LABEL,
+                parent=self,
+            )
+        if self.voice_hotkey_manager is not None:
+            self.voice_hotkey_manager.triggered.connect(self.handle_voice_hotkey)
+            self.voice_hotkey_registered = self.voice_hotkey_manager.register()
+            self.voice_hotkey_warning = self.voice_hotkey_manager.last_warning
+
+        # Bidirectional voice pipeline (strictly optional / graceful degradation)
+        self.voice_controller: VoiceSessionController | None = voice_controller
+        self.voice_init_warning: str | None = None
+        if self.voice_controller is None and enable_voice:
+            self._init_default_voice_controller()
+        if self.voice_controller is not None:
+            self.runtime.register_stop_speaking_hook(self.voice_controller.stop_speaking)
+
         self.tray_icon: QSystemTrayIcon | None = None
         self.tray_menu: QMenu | None = None
         self.bubble_tray_action: QAction | None = None
@@ -1151,6 +887,49 @@ class DesktopController(QObject):
 
         self._show_startup_info()
         self.app.aboutToQuit.connect(self.cleanup)
+
+    def _init_default_voice_controller(self) -> None:
+        try:
+            capture_backend, playback_backend = create_qt_audio_backends(parent=self)
+            stt_provider = GeminiAudioSTTProvider(client=self.runtime.agent.client)
+            tts_provider = FallbackTTSProvider()
+
+            def _on_voice_state(state_name: VoiceStateName) -> None:
+                self.runtime.set_voice_state(_VOICE_STATE_MAP[state_name])
+
+            def _on_voice_level(frame: AudioLevelFrame) -> None:
+                self.runtime.emit_audio_level(
+                    frame.rms,
+                    frame.low,
+                    frame.mid,
+                    frame.high,
+                )
+
+            def _on_voice_transcript(text: str) -> None:
+                use_deep = self.card.deep_toggle.isChecked()
+                if use_deep:
+                    self.card.deep_toggle.setChecked(False)
+                self.runtime.submit_voice_transcript(text, deep=use_deep)
+
+            def _on_voice_error(message: str) -> None:
+                self.runtime.emit_voice_error(message)
+
+            self.voice_controller = VoiceSessionController(
+                stt_provider=stt_provider,
+                tts_provider=tts_provider,
+                capture_backend=capture_backend,
+                playback_backend=playback_backend,
+                locale=self.identity.locale,
+                on_state_change=_on_voice_state,
+                on_audio_level=_on_voice_level,
+                on_transcript=_on_voice_transcript,
+                on_error=_on_voice_error,
+            )
+        except Exception as exc:
+            self.voice_controller = None
+            self.voice_init_warning = (
+                f"Subsistema de voz no disponible ({exc}); continuando en modo texto."
+            )
 
     def _setup_tray(self) -> None:
         icon = _build_tray_icon()
@@ -1198,7 +977,7 @@ class DesktopController(QObject):
             )
 
     def set_bubble_visible(self, visible: bool, *, announce: bool = True) -> None:
-        """Show or hide ONLY the floating bubble without affecting card, tray, or hotkey."""
+        """Show or hide ONLY the floating orb without affecting card, tray, or hotkeys."""
         if visible:
             self.bubble.show()
             notice = "Burbuja flotante visible."
@@ -1224,6 +1003,47 @@ class DesktopController(QObject):
         elif action == "toggle":
             self.toggle_bubble_visibility(announce=True)
 
+    def set_voice_muted(self, muted: bool) -> None:
+        if self.voice_controller is not None:
+            self.voice_controller.set_muted(bool(muted))
+        if muted:
+            self.runtime.stop_speaking()
+            self.card.set_status_message("Voz de salida silenciada (Mute).")
+        else:
+            self.card.set_status_message("Voz de salida activada.")
+
+    def handle_voice_button(self) -> None:
+        """Card voice button: stop speaking if speaking; otherwise toggle push-to-talk."""
+        if self.runtime.state in {RuntimeState.AWAITING_CONFIRM, RuntimeState.AWAITING_OTP}:
+            self.card.set_status_message(
+                "Resuelve primero la aprobación pendiente en pantalla."
+            )
+            return
+        if self.voice_controller is None:
+            self.runtime.emit_voice_error(
+                self.voice_init_warning or "El subsistema de voz no está disponible."
+            )
+            return
+        if self.voice_controller.is_speaking or self.runtime.state is RuntimeState.SPEAKING:
+            self.runtime.stop_speaking()
+            self.card.set_status_message("Reproducción de voz detenida.")
+            return
+        self.voice_controller.toggle_listening()
+
+    def handle_voice_hotkey(self) -> None:
+        """Global push-to-talk hotkey (Ctrl+Alt+Space): toggle listen or barge-in if speaking."""
+        if self.runtime.state in {RuntimeState.AWAITING_CONFIRM, RuntimeState.AWAITING_OTP}:
+            self.card.set_status_message(
+                "Resuelve primero la aprobación pendiente en pantalla."
+            )
+            return
+        if self.voice_controller is None:
+            self.runtime.emit_voice_error(
+                self.voice_init_warning or "El subsistema de voz no está disponible."
+            )
+            return
+        self.voice_controller.toggle_listening()
+
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in {
             QSystemTrayIcon.ActivationReason.Trigger,
@@ -1236,9 +1056,17 @@ class DesktopController(QObject):
         if self._start_hidden:
             notices.append("Iniciado en bandeja (burbuja oculta)")
         if self.hotkey_registered:
-            notices.append(f"Atajo global activo: {self.hotkey_manager.shortcut_label}")
+            notices.append(f"Atajo global: {self.hotkey_manager.shortcut_label}")
         elif self.hotkey_warning:
             notices.append(self.hotkey_warning)
+
+        if self.voice_hotkey_registered and self.voice_hotkey_manager is not None:
+            notices.append(f"Voz: {self.voice_hotkey_manager.shortcut_label}")
+        elif self.voice_hotkey_warning:
+            notices.append(self.voice_hotkey_warning)
+
+        if self.voice_init_warning:
+            notices.append(self.voice_init_warning)
 
         for warning in self.runtime.startup_warnings:
             notices.append(warning)
@@ -1253,6 +1081,10 @@ class DesktopController(QObject):
             self.card.set_status_message(joined)
             if self.hotkey_warning:
                 self.card.append_chat_line(f"[Aviso] {self.hotkey_warning}\n")
+            if self.voice_hotkey_warning:
+                self.card.append_chat_line(f"[Aviso] {self.voice_hotkey_warning}\n")
+            if self.voice_init_warning:
+                self.card.append_chat_line(f"[Aviso] {self.voice_init_warning}\n")
             for warning in self.runtime.startup_warnings:
                 self.card.append_chat_line(f"[Aviso] {warning}\n")
 
@@ -1300,6 +1132,12 @@ class DesktopController(QObject):
         self.runtime.run_brief()
 
     def _on_runtime_event(self, event: RuntimeEvent) -> None:
+        # Fast-path audio envelope streaming straight into the organic orb
+        if event.event_type is RuntimeEventType.AUDIO_LEVEL:
+            if event.audio_level is not None:
+                self.bubble.set_audio_level(event.audio_level)
+            return
+
         self.bubble.set_runtime_state(event.state, tainted=event.tainted)
 
         needs_approval_surface = (
@@ -1336,15 +1174,29 @@ class DesktopController(QObject):
                 5000,
             )
 
+        # Spoken feedback (strictly sanitized; never reads OTPs or secrets; respects Mute)
+        if self.voice_controller is not None:
+            if event.event_type is RuntimeEventType.ASSISTANT_MESSAGE and event.text:
+                self.voice_controller.speak(event.text)
+            elif event.event_type is RuntimeEventType.APPROVAL_REQUESTED:
+                spoken_cue = event.metadata.get("spoken_notice")
+                if isinstance(spoken_cue, str) and spoken_cue.strip():
+                    self.voice_controller.speak(spoken_cue)
+
     def cleanup(self) -> None:
         if self._cleaned_up:
             return
         self._cleaned_up = True
 
         self.hotkey_manager.unregister()
+        if self.voice_hotkey_manager is not None:
+            self.voice_hotkey_manager.unregister()
         self.bridge.detach()
         self.bubble.stop_animation()
         self.card.clear_approval_panels()
+        self.runtime.register_stop_speaking_hook(None)
+        if self.voice_controller is not None:
+            self.voice_controller.shutdown()
         self.runtime.shutdown()
 
         if self.tray_icon is not None:
@@ -1378,10 +1230,16 @@ def run_desktop_app(argv: Sequence[str] | None = None) -> int:
         start_hidden=bool(args.hidden),
     )
     controller.start()
-    mode_msg = "iniciada en bandeja (burbuja oculta)" if args.hidden else "burbuja flotante iniciada"
+    mode_msg = (
+        "iniciada en bandeja (burbuja oculta)" if args.hidden else "orbe flotante iniciado"
+    )
+    voice_hk = (
+        DEFAULT_VOICE_HOTKEY_LABEL if controller.voice_hotkey_registered else "no disponible"
+    )
     print(
         f"[{runtime.identity.name}] Interfaz de escritorio: {mode_msg} "
-        f"(atajo global: {DEFAULT_HOTKEY_LABEL if controller.hotkey_registered else 'no disponible'}). "
+        f"(tarjeta: {DEFAULT_HOTKEY_LABEL if controller.hotkey_registered else 'no disponible'} | "
+        f"voz: {voice_hk}). "
         "Mantén esta terminal abierta si deseas ver códigos OTP fuera de banda para shell_exec.",
         file=sys.stderr,
         flush=True,

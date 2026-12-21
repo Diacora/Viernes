@@ -1,6 +1,6 @@
-# Viernes (Sprints 1–6A)
+# Viernes (Sprints 1–6B)
 
-Asistente personal local-first en Python con arquitectura modular, cerebro conversacional Gemini (`google-genai`), memoria persistente local en SQLite, integración opcional de Google Workspace (Gmail + Calendar), brief diario híbrido `/brief` bajo modelo **BYO (*Bring Your Own Credentials*)**, runtime desacoplado en memoria con interfaz flotante opcional en PySide6 y compuerta de aprobación **human-in-the-loop**.
+Asistente personal local-first en Python con arquitectura modular, cerebro conversacional Gemini (`google-genai`), memoria persistente local en SQLite, integración opcional de Google Workspace (Gmail + Calendar), brief diario híbrido `/brief` bajo modelo **BYO (*Bring Your Own Credentials*)**, runtime desacoplado en memoria, interfaz flotante opcional en PySide6 con orbe orgánico audio-reactivo, voz bidireccional push-to-talk (STT + TTS) y compuerta de aprobación **human-in-the-loop**.
 
 Política de privacidad para consentimiento OAuth: [PRIVACY.md](PRIVACY.md).
 
@@ -46,6 +46,11 @@ Incluido:
   - Controlador desacoplado en memoria `AssistantRuntime` (`src/core/runtime.py`, hilo trabajador serial sin servidor HTTP) con estados `RuntimeState`, metadatos seguros `ApprovalPrompt` (nunca OTP en texto plano), eventos thread-safe `RuntimeEvent` y puentes fail-closed (`threading.Event`) para Nivel 2 y Nivel 3 (`shell_exec`).
   - Interfaz flotante opcional en PySide6 (`src/ui/desktop_app.py`, `src/ui/brief_view.py`, `src/ui/hotkey.py`): burbuja flotante arrastrable pintada con `QPainter`, tarjeta expandible con renderizado estrictamente en texto plano anti-spoofing (Chat, `BriefReport` estructurado, badge `tainted`, `/deep` de un turno, paneles Nivel 2 y Nivel 3 con `EchoMode.Password` autolimpiable), bandeja del sistema (`QSystemTrayIcon`) y atajo global Windows `Ctrl+Alt+V` vía Win32 `RegisterHotKey` con degradación limpia.
   - Dependencia opcional `[project.optional-dependencies] gui = ["PySide6>=6.12.1"]` en `pyproject.toml` y pruebas offline en `tests/test_runtime.py` y `tests/test_desktop_ui.py`.
+- **Sprint 6B**:
+  - Pipeline de voz bidireccional desacoplado (`src/voice/`): push-to-talk STT en RAM vía Gemini multimodal (`GeminiAudioSTTProvider`), TTS neuronal con `edge-tts` + decodificación en memoria `miniaudio` y fallback automático offline a Windows `System.Speech` (`FallbackTTSProvider`), sanitizador `sanitize_for_speech` (limpia Markdown, URLs, IDs, timestamps ISO, trunca ~450 caracteres y bloquea/redacta OTPs, API keys, tokens y contraseñas), analizador espectral de 3 bandas (`AudioLevelFrame`) y controlador strict half-duplex con barge-in limpio (`VoiceSessionController`).
+  - Extensión de `src/core/runtime.py` (cero imports de Qt) con estados `listening`/`speaking`, eventos `audio_level` (clamped `[0.0, 1.0]`), `transcript` y `voice_error`, garantizando que la voz nunca auto-aprueba Nivel 2 ni Nivel 3.
+  - Rediseño orgánico/audio-reactivo del orbe (`src/ui/orb_widget.py`) con `QPainter` + mezcla aditiva (`CompositionMode_Plus`), 5 cintas de plasma con deformación polar armónica, micro-partículas orbitales, transiciones suaves de color en los 7 estados y pausa automática en `hideEvent`; controles `Hablar` / `Silenciar voz` en la tarjeta y atajo global secundario `Ctrl+Alt+Space`.
+  - Dependencia opcional `[project.optional-dependencies] voice = ["edge-tts>=7.4.2", "miniaudio>=1.73"]` y pruebas offline en `tests/test_voice.py`, `tests/test_runtime.py` y `tests/test_desktop_ui.py`.
 
 Fuera de alcance por ahora:
 - Telefonía real (Twilio / SIP).
@@ -69,9 +74,16 @@ src/
     brief.py               # BriefReport, BriefEngine híbrido y formateador /brief
     runtime.py             # AssistantRuntime desacoplado en memoria (hilo serial, puentes fail-closed)
   ui/
-    desktop_app.py         # Burbuja flotante PySide6, tarjeta expandible y bandeja del sistema
+    desktop_app.py         # Orbe flotante PySide6, tarjeta expandible, voz y bandeja del sistema
+    orb_widget.py          # Orbe orgánico audio-reactivo (QPainter + CompositionMode_Plus)
     brief_view.py          # Render estructurado de BriefReport en texto plano estricto
-    hotkey.py              # Atajo global Win32 RegisterHotKey (Ctrl+Alt+V) con degradación limpia
+    hotkey.py              # Atajos globales Win32 RegisterHotKey (Ctrl+Alt+V y Ctrl+Alt+Space)
+  voice/
+    interfaces.py          # AudioLevelFrame, AudioBuffer en RAM, analizador 3 bandas y protocolos
+    sanitizer.py           # Limpieza para TTS + bloqueo/redacción de OTPs y secretos
+    stt.py                 # GeminiAudioSTTProvider (audio WAV estrictamente en RAM)
+    tts.py                 # EdgeTTSProvider + WindowsSystemSpeechTTSProvider + FallbackTTSProvider
+    audio_io.py            # VoiceSessionController (half-duplex + barge-in) y backends QtMultimedia
   adapters/
     openjarvis_runner.py     # ViernesRunner, motor sandbox y hook OpenJarvis aislado
     local_engine.py          # LocalDesktopEngine (navegador, captura mss, shell_exec, memoria)
@@ -97,9 +109,10 @@ tests/
   test_memory_store.py      # Pruebas offline de SQLite, zona horaria, perfil y memoria
   test_google_workspace.py  # Pruebas offline de Gmail, Calendar, OAuth, Composite y taint
   test_brief.py             # Pruebas offline de /brief, rúbrica híbrida, conflictos y budget
-  test_runtime.py           # Pruebas offline del runtime serial, Nivel 2/3 y fail-closed
-  test_desktop_ui.py        # Pruebas offline PySide6 (offscreen), anti-spoofing, OTP y hotkey
-pyproject.toml           # Dependencias base, extra opcional [gui] y configuración de pytest
+  test_runtime.py           # Pruebas offline del runtime serial, estados de voz, Nivel 2/3 y fail-closed
+  test_desktop_ui.py        # Pruebas offline PySide6 (offscreen), orbe reactivo, voz, OTP y hotkeys
+  test_voice.py             # Pruebas offline de sanitizador, half-duplex, barge-in, fallback TTS y cero WAV
+pyproject.toml           # Dependencias base, extras opcionales [gui]/[voice] y configuración de pytest
 ```
 
 ## Requisitos e instalación
@@ -113,9 +126,9 @@ pip install pydantic PyYAML pytest google-genai python-dotenv mss google-api-pyt
 Copy-Item .env.example .env
 # Edita .env y coloca tu GEMINI_API_KEY real (.env está ignorado en .gitignore)
 
-# Opcional (Sprint 6A): interfaz flotante de escritorio con PySide6
-pip install -e ".[gui]"
-# (o directamente: pip install --only-binary=:all: PySide6)
+# Opcional (Sprint 6A/6B): interfaz flotante de escritorio (PySide6) + voz bidireccional
+pip install -e ".[gui,voice]"
+# (o directamente: pip install --only-binary=:all: PySide6 edge-tts miniaudio)
 ```
 
 ## Configuración opcional de Google Workspace (Sprint 5A — modelo BYO)
@@ -169,7 +182,12 @@ python -m src.runner_demo
 python -m src.main
 ```
 
-En la interfaz flotante (`src.ui.desktop_app`), haz clic en la burbuja o pulsa `Ctrl+Alt+V` para abrir/cerrar la tarjeta; puedes controlar la burbuja con `/bubble [on|off]` o iniciar oculto con `--hidden` (`--no-bubble`), y el menú de bandeja permite Mostrar/Ocultar, Mostrar/Ocultar burbuja, Ejecutar Brief, Reset sesión y Salir limpiamente. Para `shell_exec` (Nivel 3), el código OTP se imprime únicamente fuera de banda en la terminal/stderr y nunca se muestra dentro de la tarjeta ni entra al historial del modelo.
+En la interfaz flotante (`src.ui.desktop_app`), haz clic en el orbe o pulsa `Ctrl+Alt+V` para abrir/cerrar la tarjeta; pulsa `Ctrl+Alt+Space` (o el botón `Hablar`) para dictado push-to-talk (o interrumpir/barge-in mientras habla) y usa `Silenciar voz` para mutear el TTS. Puedes controlar la visibilidad del orbe con `/bubble [on|off]` o iniciar oculto con `--hidden` (`--no-bubble`), y el menú de bandeja permite Mostrar/Ocultar, Mostrar/Ocultar burbuja, Ejecutar Brief, Reset sesión y Salir limpiamente. Para `shell_exec` (Nivel 3), el código OTP se imprime únicamente fuera de banda en la terminal/stderr y nunca se muestra dentro de la tarjeta, nunca se lee por TTS ni entra al historial del modelo.
+
+### Privacidad de voz (Sprint 6B)
+- **Micrófono cerrado por defecto**: no existe escucha continua (*wake word*); el micrófono se abre únicamente mientras el usuario activa push-to-talk (`Hablar` o `Ctrl+Alt+Space`) y se cierra al soltar/detener o mientras el asistente habla (*strict half-duplex*).
+- **Sin grabaciones en disco**: todo el audio capturado (STT) y sintetizado (TTS) permanece estrictamente en RAM; jamás se escriben archivos `.wav` ni `.mp3` en disco.
+- **Sin auto-aprobación por voz**: las transcripciones jamás aprueban Nivel 2 ni Nivel 3; ante una acción protegida, el asistente solo avisa verbalmente ("Necesito tu confirmación en pantalla") y exige confirmación o OTP en la tarjeta.
 
 En `src.chat_cli` puedes usar `/brief` para generar tu resumen diario priorizado (solo lectura; marca la sesión como *tainted* hasta `/reset`), `/deep <mensaje>` para activar `GEMINI_DEEP_MODEL` (`gemini-4-neon`) únicamente en ese turno aislado sin arrastrar el historial normal, `/done <id>` para completar un recordatorio, `/del <id>` para eliminar un recordatorio permanentemente, `/forget <id>` para borrar un recuerdo, `/reset` para reiniciar el contexto (y limpiar el *taint tracking* de sesión) y `/exit` para salir. Para personalizar tu rúbrica de `/brief`, copia `config/priorities.example.yaml` a `config/priorities.yaml` (ignorado en `.gitignore`). Opcionalmente configura `BROWSER_PATH` y `BROWSER_PROFILE` en `.env` para abrir URLs en un navegador/perfil concreto (p. ej. Brave). Todas las CLIs leen la identidad exclusivamente desde `config/identity.yaml` y registran cada evento en `logs/audit.jsonl`. Consulta [docs/openjarvis_pin.md](docs/openjarvis_pin.md) para el procedimiento de fijación de `open-jarvis/OpenJarvis`.
 

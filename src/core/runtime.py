@@ -45,13 +45,16 @@ from src.gate.models import ApprovalChannel, ApprovalRequest, Decision
 from src.gate.verifier import ApprovalVerifier
 from src.memory.store import MemoryStore
 from src.telemetry.audit_log import AuditLogger
+from src.voice.interfaces import ZERO_AUDIO_LEVEL, AudioLevelFrame
 
 
 class RuntimeState(str, Enum):
     """Lifecycle states exposed to any UI frontend (PySide6, future web/Tauri, CLI)."""
 
     IDLE = "idle"
+    LISTENING = "listening"
     THINKING = "thinking"
+    SPEAKING = "speaking"
     AWAITING_CONFIRM = "awaiting_confirm"
     AWAITING_OTP = "awaiting_otp"
     ERROR = "error"
@@ -66,6 +69,9 @@ class RuntimeEventType(str, Enum):
     TAINT_CHANGED = "taint_changed"
     APPROVAL_REQUESTED = "approval_requested"
     APPROVAL_RESOLVED = "approval_resolved"
+    AUDIO_LEVEL = "audio_level"
+    TRANSCRIPT = "transcript"
+    VOICE_ERROR = "voice_error"
     NOTICE = "notice"
     ERROR = "error"
 
@@ -105,6 +111,7 @@ class RuntimeEvent(BaseModel):
     text: str | None = None
     brief_report: BriefReport | None = None
     approval_prompt: ApprovalPrompt | None = None
+    audio_level: AudioLevelFrame | None = None
     request_id: str | None = None
     approved: bool | None = None
     error: str | None = None
@@ -299,6 +306,7 @@ class AssistantRuntime:
 
         self._pending_confirm: _PendingConfirm | None = None
         self._pending_otp: _PendingOtp | None = None
+        self._stop_speaking_hook: Callable[[], None] | None = None
 
         self._listeners: list[RuntimeEventListener] = []
         if on_event is not None:
@@ -483,6 +491,7 @@ class AssistantRuntime:
         text: str | None = None,
         brief_report: BriefReport | None = None,
         approval_prompt: ApprovalPrompt | None = None,
+        audio_level: AudioLevelFrame | None = None,
         request_id: str | None = None,
         approved: bool | None = None,
         error: str | None = None,
@@ -496,6 +505,7 @@ class AssistantRuntime:
             text=text,
             brief_report=brief_report,
             approval_prompt=approval_prompt,
+            audio_level=audio_level,
             request_id=request_id,
             approved=approved,
             error=error,
@@ -612,6 +622,123 @@ class AssistantRuntime:
             _WorkItem(kind="forget_memory", payload={"memory_id": int(memory_id)})
         )
 
+    def register_stop_speaking_hook(self, hook: Callable[[], None] | None) -> None:
+        """Register an optional UI/voice callback invoked by stop_speaking()."""
+        with self._op_lock:
+            self._stop_speaking_hook = hook
+
+    def set_voice_state(self, new_state: RuntimeState) -> bool:
+        """Transition voice states (idle/listening/speaking) without overriding active turns."""
+        allowed_voice_states = {
+            RuntimeState.IDLE,
+            RuntimeState.LISTENING,
+            RuntimeState.SPEAKING,
+        }
+        if new_state not in allowed_voice_states:
+            raise ValueError(
+                f"set_voice_state solo acepta idle, listening o speaking; recibido: {new_state}"
+            )
+
+        protected_states = {
+            RuntimeState.THINKING,
+            RuntimeState.AWAITING_CONFIRM,
+            RuntimeState.AWAITING_OTP,
+        }
+        with self._op_lock:
+            if self._shutdown_requested or self._state in protected_states:
+                return False
+            changed = self._state is not new_state
+            self._state = new_state
+
+        if changed:
+            self._emit(RuntimeEventType.STATE_CHANGED, state=new_state)
+        return True
+
+    def emit_audio_level(
+        self,
+        rms: float,
+        low: float = 0.0,
+        mid: float = 0.0,
+        high: float = 0.0,
+    ) -> RuntimeEvent:
+        """Emit a clamped [0.0, 1.0] AudioLevelFrame event for audio-reactive UIs."""
+        frame = AudioLevelFrame(rms=rms, low=low, mid=mid, high=high)
+        return self._emit(
+            RuntimeEventType.AUDIO_LEVEL,
+            audio_level=frame,
+        )
+
+    def emit_voice_error(self, message: str) -> RuntimeEvent:
+        """Emit a non-fatal voice error and gracefully return voice states to idle."""
+        cleaned = message.strip() or "Error de audio no especificado."
+        with self._op_lock:
+            reset_to_idle = self._state in {RuntimeState.LISTENING, RuntimeState.SPEAKING}
+            if reset_to_idle:
+                self._state = RuntimeState.IDLE
+        if reset_to_idle:
+            self._emit(RuntimeEventType.STATE_CHANGED, state=RuntimeState.IDLE)
+            self._emit(RuntimeEventType.AUDIO_LEVEL, audio_level=ZERO_AUDIO_LEVEL)
+        return self._emit(
+            RuntimeEventType.VOICE_ERROR,
+            error=cleaned,
+            metadata={"source": "voice"},
+        )
+
+    def submit_voice_transcript(self, transcript: str, deep: bool = False) -> bool:
+        """Route a speech transcript into send_message while strictly forbidding auto-approval.
+
+        Security invariant: voice transcripts NEVER auto-approve Nivel 2 or Nivel 3 prompts.
+        """
+        cleaned = transcript.strip()
+        if not cleaned:
+            self._emit(
+                RuntimeEventType.NOTICE,
+                text="Transcripción de voz vacía.",
+                metadata={"code": "empty_transcript"},
+            )
+            return False
+
+        with self._approval_lock:
+            approval_pending = (
+                self._pending_confirm is not None or self._pending_otp is not None
+            )
+        if approval_pending:
+            self._emit(
+                RuntimeEventType.NOTICE,
+                text=(
+                    "Hay una aprobación pendiente en pantalla. "
+                    "La transcripción de voz nunca aprueba acciones automáticamente."
+                ),
+                metadata={"code": "approval_pending", "source": "voice"},
+            )
+            return False
+
+        self._emit(
+            RuntimeEventType.TRANSCRIPT,
+            text=cleaned,
+            metadata={"source": "voice", "deep": bool(deep)},
+        )
+        return self.send_message(cleaned, deep=deep)
+
+    def stop_speaking(self) -> bool:
+        """Stop active TTS playback cleanly and return from speaking to idle."""
+        with self._op_lock:
+            hook = self._stop_speaking_hook
+            was_speaking = self._state is RuntimeState.SPEAKING
+            if was_speaking:
+                self._state = RuntimeState.IDLE
+
+        if hook is not None:
+            try:
+                hook()
+            except Exception:
+                pass
+
+        if was_speaking:
+            self._emit(RuntimeEventType.AUDIO_LEVEL, audio_level=ZERO_AUDIO_LEVEL)
+            self._emit(RuntimeEventType.STATE_CHANGED, state=RuntimeState.IDLE)
+        return was_speaking
+
     def submit_local_confirm(self, request_id: str, approved: bool) -> bool:
         """Resolve a pending Nivel 2 local confirmation without blocking the UI thread."""
         with self._approval_lock:
@@ -697,6 +824,7 @@ class AssistantRuntime:
             text=prompt.summary,
             approval_prompt=prompt,
             request_id=request_id,
+            metadata={"spoken_notice": "Necesito tu confirmación en pantalla."},
         )
 
         signaled = pending.event.wait(timeout=self.confirm_timeout_seconds)
@@ -757,6 +885,7 @@ class AssistantRuntime:
             text=prompt.summary,
             approval_prompt=prompt,
             request_id=request.id,
+            metadata={"spoken_notice": "Necesito tu código de verificación en pantalla."},
         )
 
         signaled = pending.event.wait(timeout=self.otp_timeout_seconds)

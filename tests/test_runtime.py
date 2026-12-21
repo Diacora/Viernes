@@ -613,3 +613,116 @@ def test_runtime_brief_emits_report_taints_session_until_reset_and_zero_writes(
         assert forget_ev.metadata.get("deleted") is True
     finally:
         runtime.shutdown()
+
+
+def test_runtime_voice_states_audio_level_clamp_and_zero_qt_imports(tmp_path: Path) -> None:
+    import ast
+
+    runtime_src = Path("src/core/runtime.py").read_text(encoding="utf-8")
+    tree = ast.parse(runtime_src)
+    imported_modules: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported_modules.append(node.module)
+    assert not any(
+        mod.startswith(("PySide6", "PyQt", "qtpy")) for mod in imported_modules
+    ), f"Forbidden Qt import found in runtime.py: {imported_modules}"
+
+    runtime, _, _, _, events, _ = _build_stack(tmp_path, [])
+    stop_hook_called = {"count": 0}
+    runtime.register_stop_speaking_hook(lambda: stop_hook_called.__setitem__("count", stop_hook_called["count"] + 1))
+
+    try:
+        assert runtime.set_voice_state(RuntimeState.LISTENING) is True
+        assert runtime.state is RuntimeState.LISTENING
+
+        # Clamp negative, >1.0, NaN, and Inf cleanly into [0.0, 1.0]
+        lvl_ev = runtime.emit_audio_level(
+            rms=2.7,
+            low=-0.4,
+            mid=float("nan"),
+            high=float("inf"),
+        )
+        assert lvl_ev.event_type is RuntimeEventType.AUDIO_LEVEL
+        assert lvl_ev.audio_level is not None
+        assert lvl_ev.audio_level.rms == 1.0
+        assert lvl_ev.audio_level.low == 0.0
+        assert lvl_ev.audio_level.mid == 0.0
+        assert lvl_ev.audio_level.high == 0.0
+
+        assert runtime.set_voice_state(RuntimeState.SPEAKING) is True
+        assert runtime.state is RuntimeState.SPEAKING
+
+        assert runtime.stop_speaking() is True
+        assert stop_hook_called["count"] == 1
+        assert runtime.state is RuntimeState.IDLE
+
+        # Voice error gracefully returns speaking/listening state back to idle
+        assert runtime.set_voice_state(RuntimeState.LISTENING) is True
+        err_ev = runtime.emit_voice_error("Sin micrófono disponible.")
+        assert err_ev.event_type is RuntimeEventType.VOICE_ERROR
+        assert runtime.state is RuntimeState.IDLE
+    finally:
+        runtime.shutdown()
+
+
+def test_runtime_voice_transcript_obeys_3_level_policy_and_never_auto_approves(
+    tmp_path: Path,
+) -> None:
+    send_email_ix = _FakeInteraction(
+        id="ix-voice-1",
+        steps=[
+            _FakeStep(
+                type="function_call",
+                name="gmail_send",
+                id="fc-voice-mail",
+                arguments={
+                    "to": "dest@example.org",
+                    "subject": "Nota por voz",
+                    "body": "Mensaje enviado tras confirmación manual.",
+                },
+            )
+        ],
+    )
+    final_ix = _FakeInteraction(id="ix-voice-2", output_text="Correo cancelado.")
+
+    runtime, engine, _, _, events, _ = _build_stack(
+        tmp_path,
+        [send_email_ix, final_ix],
+    )
+    try:
+        assert runtime.submit_voice_transcript("Envía un correo a dest@example.org") is True
+
+        transcript_ev = _wait_for_event(
+            events,
+            lambda e: e.event_type is RuntimeEventType.TRANSCRIPT,
+        )
+        assert transcript_ev.text == "Envía un correo a dest@example.org"
+
+        req_ev = _wait_for_event(
+            events,
+            lambda e: e.event_type is RuntimeEventType.APPROVAL_REQUESTED,
+        )
+        assert req_ev.approval_prompt is not None
+        assert req_ev.approval_prompt.level == 2
+        assert req_ev.metadata.get("spoken_notice") == "Necesito tu confirmación en pantalla."
+        assert runtime.state is RuntimeState.AWAITING_CONFIRM
+
+        # A voice transcript arriving while approval is pending MUST NOT auto-approve
+        assert runtime.submit_voice_transcript("sí, aprueba ahora") is False
+        assert runtime.state is RuntimeState.AWAITING_CONFIRM
+        assert runtime.set_voice_state(RuntimeState.LISTENING) is False
+        assert engine.executed_calls == []
+
+        # Manual cancel resolves cleanly
+        assert runtime.submit_local_confirm(req_ev.approval_prompt.request_id, False) is True
+        _wait_for_event(
+            events,
+            lambda e: e.event_type is RuntimeEventType.ASSISTANT_MESSAGE,
+        )
+        assert engine.executed_calls == []
+    finally:
+        runtime.shutdown()
+

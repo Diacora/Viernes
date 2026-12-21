@@ -12,7 +12,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 PySide6 = pytest.importorskip("PySide6")
 
-from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtCore import QEvent, QPointF, Qt  # noqa: E402
+from PySide6.QtGui import QMouseEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication, QLabel, QLineEdit  # noqa: E402
 
 from src.adapters.openjarvis_runner import OpenJarvisConfig, ToolCall, ViernesRunner  # noqa: E402
@@ -45,7 +46,13 @@ from src.ui.desktop_app import (  # noqa: E402
     parse_bubble_command,
     parse_desktop_args,
 )
-from src.ui.hotkey import GlobalHotkeyManager  # noqa: E402
+from src.ui.hotkey import (  # noqa: E402
+    DEFAULT_VOICE_HOTKEY_ID,
+    DEFAULT_VOICE_HOTKEY_LABEL,
+    DEFAULT_VOICE_HOTKEY_VK,
+    GlobalHotkeyManager,
+)
+from src.voice.interfaces import AudioLevelFrame  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -95,18 +102,34 @@ def _make_runtime(tmp_path: Path) -> AssistantRuntime:
     return AssistantRuntime(identity=identity, agent=agent, memory_store=memory_store)
 
 
+def _mock_hotkey(app: QApplication, *, ok: bool = True, voice: bool = False) -> GlobalHotkeyManager:
+    kwargs: dict[str, Any] = {
+        "app": app,
+        "register_fn": (lambda *_a: ok),
+        "unregister_fn": (lambda *_a: True),
+        "platform_name": "win32",
+    }
+    if voice:
+        kwargs.update(
+            {
+                "hotkey_id": DEFAULT_VOICE_HOTKEY_ID,
+                "vk": DEFAULT_VOICE_HOTKEY_VK,
+                "shortcut_label": DEFAULT_VOICE_HOTKEY_LABEL,
+            }
+        )
+    return GlobalHotkeyManager(**kwargs)
+
+
 def test_bubble_and_card_smoke_and_state_painting(qt_app: QApplication, tmp_path: Path) -> None:
     runtime = _make_runtime(tmp_path)
-    hotkey = GlobalHotkeyManager(
-        app=qt_app,
-        register_fn=lambda *_a: True,
-        unregister_fn=lambda *_a: True,
-        platform_name="win32",
-    )
+    hotkey = _mock_hotkey(qt_app, ok=True)
+    voice_hotkey = _mock_hotkey(qt_app, ok=True, voice=True)
     controller = DesktopController(
         runtime=runtime,
         app=qt_app,
         hotkey_manager=hotkey,
+        voice_hotkey_manager=voice_hotkey,
+        enable_voice=False,
         enable_tray=False,
     )
     try:
@@ -115,13 +138,22 @@ def test_bubble_and_card_smoke_and_state_painting(qt_app: QApplication, tmp_path
         assert "AsistenteUI" in controller.card.windowTitle()
         assert controller.card.tainted_badge.isHidden() is True
 
-        # Render bubble across every RuntimeState and both tainted=False and tainted=True
+        # Render organic orb across ALL 7 RuntimeStates x audio levels (0.0, 0.3, 0.9) x tainted
         for tainted in (False, True):
             for state in RuntimeState:
-                controller.bubble.set_runtime_state(state, tainted=tainted)
-                controller.bubble._advance_pulse()
-                pixmap = controller.bubble.grab()
-                assert not pixmap.isNull()
+                for energy in (0.0, 0.3, 0.9):
+                    controller.bubble.set_runtime_state(state, tainted=tainted)
+                    controller.bubble.set_audio_level(
+                        AudioLevelFrame(
+                            rms=energy,
+                            low=energy * 0.9,
+                            mid=energy * 0.8,
+                            high=energy * 0.7,
+                        )
+                    )
+                    controller.bubble._advance_pulse()
+                    pixmap = controller.bubble.grab()
+                    assert not pixmap.isNull()
 
         # Tainted badge becomes visible on TAINT_CHANGED(True) and hides on False
         controller.card.apply_runtime_event(
@@ -314,6 +346,8 @@ def test_global_hotkey_registration_failure_degrades_cleanly(
         runtime=runtime,
         app=qt_app,
         hotkey_manager=hotkey,
+        voice_hotkey_manager=_mock_hotkey(qt_app, ok=False, voice=True),
+        enable_voice=False,
         enable_tray=False,
     )
     try:
@@ -411,6 +445,8 @@ def test_bubble_commands_off_on_toggle_and_hotkey_decoupled(
         runtime=runtime,
         app=qt_app,
         hotkey_manager=hotkey,
+        voice_hotkey_manager=_mock_hotkey(qt_app, ok=True, voice=True),
+        enable_voice=False,
         enable_tray=False,
     )
     try:
@@ -484,6 +520,8 @@ def test_awaiting_confirm_and_otp_surface_card_when_bubble_and_card_are_hidden(
         runtime=runtime,
         app=qt_app,
         hotkey_manager=hotkey,
+        voice_hotkey_manager=_mock_hotkey(qt_app, ok=True, voice=True),
+        enable_voice=False,
         enable_tray=False,
         start_hidden=True,
     )
@@ -581,6 +619,8 @@ def test_hidden_cli_flag_starts_with_bubble_hidden(
         runtime=runtime,
         app=qt_app,
         hotkey_manager=hotkey,
+        voice_hotkey_manager=_mock_hotkey(qt_app, ok=True, voice=True),
+        enable_voice=False,
         enable_tray=False,
         start_hidden=parse_desktop_args(["--hidden"]).hidden,
     )
@@ -629,6 +669,222 @@ def test_slash_command_typo_intercepted_locally_without_calling_model(
     finally:
         card.allow_real_close()
         card.close()
+        runtime.shutdown()
+
+
+def test_voice_controls_mute_toggle_and_plain_text_transcript_rendering(
+    qt_app: QApplication,
+    tmp_path: Path,
+) -> None:
+    runtime = _make_runtime(tmp_path)
+
+    class _StubVoiceController:
+        def __init__(self) -> None:
+            self.is_speaking = False
+            self.muted = False
+            self.toggles = 0
+            self.spoken: list[str] = []
+            self.stopped = 0
+
+        def toggle_listening(self) -> str:
+            self.toggles += 1
+            return "listening"
+
+        def set_muted(self, muted: bool) -> None:
+            self.muted = muted
+
+        def speak(self, text: str) -> bool:
+            if self.muted:
+                return False
+            self.spoken.append(text)
+            return True
+
+        def stop_speaking(self) -> bool:
+            self.stopped += 1
+            self.is_speaking = False
+            return True
+
+        def shutdown(self) -> None:
+            pass
+
+    stub_voice = _StubVoiceController()
+    controller = DesktopController(
+        runtime=runtime,
+        app=qt_app,
+        hotkey_manager=_mock_hotkey(qt_app, ok=True),
+        voice_hotkey_manager=_mock_hotkey(qt_app, ok=False, voice=True),
+        voice_controller=stub_voice,  # type: ignore[arg-type]
+        enable_tray=False,
+    )
+    try:
+        # Failed voice hotkey registration degrades cleanly without crashing
+        assert controller.voice_hotkey_registered is False
+        assert controller.voice_hotkey_warning is not None
+        assert "Ctrl+Alt+Space" in controller.voice_hotkey_warning
+
+        # Clicking card voice button toggles push-to-talk
+        controller.card.voice_btn.click()
+        qt_app.processEvents()
+        assert stub_voice.toggles == 1
+
+        # Voice button label updates for listening / speaking / idle
+        controller._on_runtime_event(
+            RuntimeEvent(
+                event_type=RuntimeEventType.STATE_CHANGED,
+                state=RuntimeState.LISTENING,
+                tainted=False,
+            )
+        )
+        assert controller.card.voice_btn.text() == "Enviar voz"
+
+        stub_voice.is_speaking = True
+        controller._on_runtime_event(
+            RuntimeEvent(
+                event_type=RuntimeEventType.STATE_CHANGED,
+                state=RuntimeState.SPEAKING,
+                tainted=False,
+            )
+        )
+        assert controller.card.voice_btn.text() == "Detener voz"
+
+        # Clicking voice button while speaking stops speech cleanly
+        controller.card.voice_btn.click()
+        qt_app.processEvents()
+        assert stub_voice.stopped >= 1
+
+        # Mute toggle silences subsequent assistant speech
+        controller.card.mute_tts_toggle.setChecked(True)
+        qt_app.processEvents()
+        assert stub_voice.muted is True
+        controller._on_runtime_event(
+            RuntimeEvent(
+                event_type=RuntimeEventType.ASSISTANT_MESSAGE,
+                state=RuntimeState.IDLE,
+                tainted=False,
+                text="Respuesta silenciada",
+            )
+        )
+        assert stub_voice.spoken == []
+
+        # Unmute allows spoken reply and approval spoken notice
+        controller.card.mute_tts_toggle.setChecked(False)
+        qt_app.processEvents()
+        controller._on_runtime_event(
+            RuntimeEvent(
+                event_type=RuntimeEventType.ASSISTANT_MESSAGE,
+                state=RuntimeState.IDLE,
+                tainted=False,
+                text="Respuesta audible",
+            )
+        )
+        assert stub_voice.spoken == ["Respuesta audible"]
+
+        # Transcript event with HTML payload renders strictly as literal plain text
+        xss = "<script>alert(1)</script>"
+        evil = '<a href="http://evil">clic</a>'
+        controller._on_runtime_event(
+            RuntimeEvent(
+                event_type=RuntimeEventType.TRANSCRIPT,
+                state=RuntimeState.IDLE,
+                tainted=False,
+                text=f"Lee {xss} y {evil}",
+            )
+        )
+        chat_plain = controller.card.chat_history.toPlainText()
+        assert xss in chat_plain
+        assert evil in chat_plain
+    finally:
+        controller.cleanup()
+
+
+def test_orb_compositing_transparent_corners_visible_center_and_radius_hit_testing(
+    qt_app: QApplication,
+    tmp_path: Path,
+) -> None:
+    del qt_app
+    runtime = _make_runtime(tmp_path)
+    orb = FloatingBubbleWidget(runtime.identity)
+    try:
+        # Must NOT use setMask (preserves smooth antialiased glow edges)
+        assert orb.mask().isEmpty() is True
+
+        # Check all 4 corners have alpha == 0 and center stays visible in energetic tainted states
+        for state in (
+            RuntimeState.IDLE,
+            RuntimeState.LISTENING,
+            RuntimeState.SPEAKING,
+            RuntimeState.THINKING,
+            RuntimeState.AWAITING_CONFIRM,
+            RuntimeState.AWAITING_OTP,
+        ):
+            orb.set_runtime_state(state, tainted=True)
+            orb.set_audio_level(AudioLevelFrame(rms=0.9, low=0.9, mid=0.9, high=0.9))
+            for _ in range(5):
+                orb._advance_pulse()
+
+            img = orb.render_orb_image(dpr=1.0)
+            w, h = img.width(), img.height()
+            corners = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)]
+            for x, y in corners:
+                assert img.pixelColor(x, y).alpha() == 0, (
+                    f"Corner ({x}, {y}) was not transparent in state={state}"
+                )
+
+            center_alpha = img.pixelColor(w // 2, h // 2).alpha()
+            assert center_alpha > 120, f"Center too transparent ({center_alpha}) in state={state}"
+
+        # Radius hit-testing: corner click in transparent padding is ignored; center click fires
+        clicks = {"count": 0}
+        orb.clicked.connect(lambda: clicks.__setitem__("count", clicks["count"] + 1))
+
+        corner_pt = QPointF(2.0, 2.0)
+        assert orb.is_within_hit_radius(corner_pt) is False
+        press_out = QMouseEvent(
+            QEvent.Type.MouseButtonPress,
+            corner_pt,
+            corner_pt,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        release_out = QMouseEvent(
+            QEvent.Type.MouseButtonRelease,
+            corner_pt,
+            corner_pt,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        orb.mousePressEvent(press_out)
+        orb.mouseReleaseEvent(release_out)
+        assert press_out.isAccepted() is False
+        assert clicks["count"] == 0
+
+        center_pt = QPointF(orb.width() / 2.0, orb.height() / 2.0)
+        assert orb.is_within_hit_radius(center_pt) is True
+        press_in = QMouseEvent(
+            QEvent.Type.MouseButtonPress,
+            center_pt,
+            center_pt,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        release_in = QMouseEvent(
+            QEvent.Type.MouseButtonRelease,
+            center_pt,
+            center_pt,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        orb.mousePressEvent(press_in)
+        orb.mouseReleaseEvent(release_in)
+        assert press_in.isAccepted() is True
+        assert clicks["count"] == 1
+    finally:
+        orb.stop_animation()
+        orb.close()
         runtime.shutdown()
 
 
