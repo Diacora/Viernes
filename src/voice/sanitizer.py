@@ -139,3 +139,97 @@ def sanitize_for_speech(text: str, *, max_chars: int = DEFAULT_MAX_SPEECH_CHARS)
             head = f"{head}."
 
     return f"{head} {TRUNCATION_SUFFIX}".strip()
+
+
+_ABBREV_ENDINGS = (
+    "p. ej.",
+    "ej.",
+    "sr.",
+    "sra.",
+    "srta.",
+    "dr.",
+    "dra.",
+    "ing.",
+    "lic.",
+    "prof.",
+    "etc.",
+    "vs.",
+    "no.",
+    "núm.",
+    "tel.",
+)
+_SINGLE_LETTER_ABBREV_RE = re.compile(r"(?:^|\s)[a-z]\.$")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+")
+
+
+def _ends_with_abbreviation(text: str) -> bool:
+    lowered = text.lower()
+    if any(lowered.endswith(abbr) for abbr in _ABBREV_ENDINGS):
+        return True
+    return bool(_SINGLE_LETTER_ABBREV_RE.search(lowered))
+
+
+def _split_long_clause(sentence: str, max_chars: int) -> list[str]:
+    text = sentence.strip()
+    if len(text) <= max_chars:
+        return [text] if text else []
+
+    pieces: list[str] = []
+    remaining = text
+    while len(remaining) > max_chars:
+        window = remaining[:max_chars]
+        cut = max(window.rfind("; "), window.rfind(": "), window.rfind(", "))
+        if cut >= int(max_chars * 0.4):
+            head = remaining[: cut + 1].strip()
+            remaining = remaining[cut + 1 :].strip()
+        else:
+            word_cut = window.rfind(" ")
+            if word_cut > 0:
+                head = remaining[:word_cut].strip()
+                remaining = remaining[word_cut + 1 :].strip()
+            else:
+                head = window.strip()
+                remaining = remaining[max_chars:].strip()
+        if head:
+            pieces.append(head)
+    if remaining:
+        pieces.append(remaining)
+    return pieces
+
+
+def chunk_sentences(text: str, *, max_chunk_chars: int = 180) -> list[str]:
+    """Split sanitized text into natural spoken sentence chunks for low-latency streaming TTS.
+
+    Preserves decimals and common Spanish abbreviations while keeping the first chunk
+    short enough to begin speaking immediately as subsequent chunks synthesize.
+    """
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if not cleaned:
+        return []
+    limit = max(40, int(max_chunk_chars))
+
+    raw_parts = _SENTENCE_SPLIT_RE.split(cleaned)
+    merged_sentences: list[str] = []
+    for part in raw_parts:
+        token = part.strip()
+        if not token:
+            continue
+        if merged_sentences:
+            is_abbrev = _ends_with_abbreviation(merged_sentences[-1])
+            is_tiny = len(merged_sentences[-1]) < 14
+            if is_abbrev or is_tiny:
+                merged_sentences[-1] = f"{merged_sentences[-1]} {token}"
+                continue
+        merged_sentences.append(token)
+
+    chunks: list[str] = []
+    for sentence in merged_sentences:
+        chunks.extend(_split_long_clause(sentence, limit))
+
+    # Avoid tiny orphaned last fragments when safe to attach to previous chunk
+    if len(chunks) >= 2 and len(chunks[-1]) < 12 and (len(chunks[-2]) + 1 + len(chunks[-1])) <= limit:
+        chunks[-2] = f"{chunks[-2]} {chunks[-1]}"
+        chunks.pop()
+
+    return chunks
+

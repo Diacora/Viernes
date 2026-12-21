@@ -16,9 +16,10 @@ from src.voice.interfaces import (
     AudioBuffer,
     AudioLevelFrame,
     SpeechPlaybackEvent,
+    adapt_pcm16_buffer,
     analyze_pcm16_frame,
 )
-from src.voice.sanitizer import TRUNCATION_SUFFIX, sanitize_for_speech
+from src.voice.sanitizer import TRUNCATION_SUFFIX, chunk_sentences, sanitize_for_speech
 from src.voice.stt import GeminiAudioSTTProvider
 from src.voice.tts import (
     EdgeTTSProvider,
@@ -379,3 +380,192 @@ def test_stt_and_tts_keep_audio_strictly_in_ram_with_zero_wav_files_on_disk(
     # Zero audio files written to disk anywhere inside tmp_path
     assert list(tmp_path.rglob("*.wav")) == []
     assert list(tmp_path.rglob("*.mp3")) == []
+
+
+def test_chunk_sentences_splits_cleanly_and_preserves_abbreviations_and_decimals() -> None:
+    text = (
+        "Hola, tienes 3.14 horas libres hoy. "
+        "Puedes revisar p. ej. tu correo urgente! "
+        "¿Quieres que abra el calendario ahora?"
+    )
+    chunks = chunk_sentences(text, max_chunk_chars=120)
+    assert len(chunks) == 3
+    assert chunks[0] == "Hola, tienes 3.14 horas libres hoy."
+    assert chunks[1] == "Puedes revisar p. ej. tu correo urgente!"
+    assert chunks[2] == "¿Quieres que abra el calendario ahora?"
+
+    # Very long single sentence splits cleanly at clause/word boundary
+    long_sentence = (
+        "Primera cláusula larga con varios detalles importantes, "
+        "segunda cláusula adicional con contexto extra, "
+        "tercera cláusula final para cerrar el resumen."
+    )
+    long_chunks = chunk_sentences(long_sentence, max_chunk_chars=75)
+    assert len(long_chunks) >= 2
+    assert all(len(c) <= 75 for c in long_chunks)
+    assert chunk_sentences("   ") == []
+
+
+def test_pipelined_sentence_streaming_telemetry_and_immediate_barge_in(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    import time
+
+    monkeypatch.chdir(tmp_path)
+
+    chunk0_started_playing = threading.Event()
+    release_chunk1_synth = threading.Event()
+    chunk1_synth_entered = threading.Event()
+
+    class _PipelinedTTS:
+        provider_name = "edge-tts"
+
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def synthesize(self, text: str, *, voice: str | None = None) -> AudioBuffer:
+            del voice
+            self.calls.append(text)
+            if len(self.calls) == 2:
+                chunk1_synth_entered.set()
+                release_chunk1_synth.wait(timeout=3.0)
+            return AudioBuffer(
+                pcm_bytes=_generate_sine_pcm16(440.0, duration_s=0.1, sample_rate=24000),
+                sample_rate=24000,
+                channels=1,
+                sample_width=2,
+            )
+
+    class _GaplessFakePlayback:
+        def __init__(self) -> None:
+            self.started_chunks: list[AudioBuffer] = []
+            self.appended_chunks: list[AudioBuffer] = []
+            self.eof_marked = False
+            self.stop_calls = 0
+
+        def is_available(self) -> bool:
+            return True
+
+        def start_playback(
+            self,
+            audio: AudioBuffer,
+            *,
+            on_level: Any,
+            on_finished: Any,
+            on_error: Any,
+            stream_eof: bool = True,
+        ) -> None:
+            del on_level, on_finished, on_error, stream_eof
+            self.started_chunks.append(audio)
+            chunk0_started_playing.set()
+
+        def append_audio(self, audio: AudioBuffer) -> None:
+            self.appended_chunks.append(audio)
+
+        def mark_stream_end(self) -> None:
+            self.eof_marked = True
+
+        def stop(self) -> None:
+            self.stop_calls += 1
+
+    capture = _FakeCaptureBackend(available=True)
+    playback = _GaplessFakePlayback()
+    tts = _PipelinedTTS()
+    logs: list[str] = []
+
+    controller = VoiceSessionController(
+        stt_provider=_FakeSTT("Consulta rápida"),
+        tts_provider=tts,
+        capture_backend=capture,
+        playback_backend=playback,
+        log_fn=logs.append,
+        async_workers=True,
+    )
+    try:
+        # First sentence MUST start playing BEFORE sentence 2 finishes synthesizing!
+        secret_like = "Listo, tu agenda está libre hoy. La segunda frase incluye código OTP: 918273."
+        assert controller.speak(secret_like, agent_ms=345) is True
+        assert chunk0_started_playing.wait(timeout=2.0)
+        assert chunk1_synth_entered.wait(timeout=2.0)
+        assert len(playback.started_chunks) == 1
+        assert len(playback.appended_chunks) == 0
+
+        # Telemetry log reports timing/provider/rate without leaking spoken text or OTP
+        assert len(logs) == 1
+        assert "[voice]" in logs[0]
+        assert "agent_ms=345" in logs[0]
+        assert "provider=edge" in logs[0]
+        assert "rate=24000" in logs[0]
+        assert "918273" not in logs[0]
+        assert "agenda" not in logs[0]
+
+        # Immediate barge-in while chunk 1 is still synthesizing cancels cleanly
+        assert controller.start_listening() is True
+        assert controller.is_speaking is False
+        assert controller.is_listening is True
+        assert playback.stop_calls >= 1
+
+        release_chunk1_synth.set()
+        time.sleep(0.05)
+        # Cancelled generation MUST NOT append chunk 1 after barge-in
+        assert playback.appended_chunks == []
+        assert playback.eof_marked is False
+
+        assert list(tmp_path.rglob("*.wav")) == []
+        assert list(tmp_path.rglob("*.mp3")) == []
+    finally:
+        release_chunk1_synth.set()
+        controller.shutdown()
+
+
+def test_fallback_edge_to_sapi_reports_sapi_in_telemetry_and_resamples_in_ram(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    sample_buf = AudioBuffer(
+        pcm_bytes=_generate_sine_pcm16(330.0, duration_s=0.1, sample_rate=22050),
+        sample_rate=22050,
+        channels=1,
+        sample_width=2,
+    )
+    b64_wav = base64.b64encode(sample_buf.to_wav_bytes()).decode("ascii")
+
+    def _fake_ps(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args=["powershell"], returncode=0, stdout=b64_wav, stderr="")
+
+    fallback_tts = FallbackTTSProvider(
+        primary=EdgeTTSProvider(mp3_fetcher=lambda _t, _v: (_ for _ in ()).throw(ConnectionError("offline"))),
+        fallback=WindowsSystemSpeechTTSProvider(subprocess_runner=_fake_ps, platform_name="win32"),
+    )
+    logs: list[str] = []
+    playback = _FakePlaybackBackend(available=True, auto_finish=True)
+    controller = VoiceSessionController(
+        stt_provider=_FakeSTT(),
+        tts_provider=fallback_tts,
+        capture_backend=_FakeCaptureBackend(available=True),
+        playback_backend=playback,
+        log_fn=logs.append,
+        async_workers=False,
+    )
+
+    assert controller.speak("Respuesta con respaldo local.", agent_ms=120) is True
+    assert fallback_tts.last_provider_used == "windows-sapi"
+    assert len(logs) == 1
+    assert "provider=sapi" in logs[0]
+    assert "rate=22050" in logs[0]
+    assert "agent_ms=120" in logs[0]
+
+    # Verify in-RAM PCM adaptation (e.g. 22050 mono -> 48000 stereo for WASAPI)
+    adapted = adapt_pcm16_buffer(sample_buf, target_sample_rate=48000, target_channels=2)
+    assert adapted.sample_rate == 48000
+    assert adapted.channels == 2
+    assert adapted.sample_width == 2
+    assert adapted.duration_seconds == pytest.approx(sample_buf.duration_seconds, abs=0.01)
+
+    assert list(tmp_path.rglob("*.wav")) == []
+    assert list(tmp_path.rglob("*.mp3")) == []
+

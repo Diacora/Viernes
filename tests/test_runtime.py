@@ -726,3 +726,44 @@ def test_runtime_voice_transcript_obeys_3_level_policy_and_never_auto_approves(
     finally:
         runtime.shutdown()
 
+
+def test_runtime_voice_mode_injects_ephemeral_ear_instruction_only_for_voice_turns(
+    tmp_path: Path,
+) -> None:
+    runtime, _, client, _, events, _ = _build_stack(
+        tmp_path,
+        [
+            _FakeInteraction(id="ix-v1", output_text="Claro, hoy tienes una reunión a las tres."),
+            _FakeInteraction(id="ix-t2", output_text="Respuesta escrita normal."),
+        ],
+    )
+    try:
+        # 1. Voice-originated turn includes ephemeral 'Modo oído' instruction + agent_ms telemetry
+        assert runtime.submit_voice_transcript("¿Qué tengo hoy?") is True
+        voice_msg = _wait_for_event(
+            events,
+            lambda e: e.event_type is RuntimeEventType.ASSISTANT_MESSAGE,
+        )
+        assert voice_msg.metadata.get("voice_mode") is True
+        assert isinstance(voice_msg.metadata.get("agent_ms"), int)
+        assert "Modo oído" in client.calls[0]["system_instruction"]
+
+        _wait_for_event(
+            events,
+            lambda e: e.event_type is RuntimeEventType.STATE_CHANGED
+            and e.state is RuntimeState.IDLE,
+        )
+
+        # 2. Subsequent typed chat turn MUST NOT carry 'Modo oído'
+        events.clear()
+        assert runtime.send_message("Dame un análisis detallado") is True
+        text_msg = _wait_for_event(
+            events,
+            lambda e: e.event_type is RuntimeEventType.ASSISTANT_MESSAGE,
+        )
+        assert text_msg.metadata.get("voice_mode") is False
+        assert "Modo oído" not in client.calls[1]["system_instruction"]
+    finally:
+        runtime.shutdown()
+
+

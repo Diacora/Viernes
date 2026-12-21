@@ -15,6 +15,16 @@ from src.voice.interfaces import AudioBuffer, AudioLevelFrame, TTSProvider, anal
 DEFAULT_EDGE_TTS_VOICE = "es-MX-DaliaNeural"
 DEFAULT_TTS_SAMPLE_RATE = 24000
 
+
+def short_provider_tag(provider_name: str) -> str:
+    """Normalize provider identifier for concise debug telemetry logs."""
+    cleaned = (provider_name or "").strip().lower()
+    if cleaned in {"edge-tts", "edge"}:
+        return "edge"
+    if cleaned in {"windows-sapi", "sapi"}:
+        return "sapi"
+    return cleaned or "tts"
+
 _POWERSHELL_SAPI_SCRIPT = r"""
 [Console]::InputEncoding = [System.Text.Encoding]::UTF8
 $text = [Console]::In.ReadToEnd()

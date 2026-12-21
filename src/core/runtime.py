@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import queue
 import sys
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -46,6 +48,14 @@ from src.gate.verifier import ApprovalVerifier
 from src.memory.store import MemoryStore
 from src.telemetry.audit_log import AuditLogger
 from src.voice.interfaces import ZERO_AUDIO_LEVEL, AudioLevelFrame
+
+
+VOICE_EAR_MODE_INSTRUCTION = (
+    "Modo oído (solo para este turno por voz): responde de forma breve, natural y "
+    "conversacional en 1 a 3 frases, sin Markdown, sin asteriscos ni listas largas; "
+    "si el tema requiere detalle extenso, da un resumen hablado claro e indica que "
+    "el detalle completo queda en pantalla."
+)
 
 
 class RuntimeState(str, Enum):
@@ -718,7 +728,12 @@ class AssistantRuntime:
             text=cleaned,
             metadata={"source": "voice", "deep": bool(deep)},
         )
-        return self.send_message(cleaned, deep=deep)
+        return self._enqueue_operation(
+            _WorkItem(
+                kind="send_message",
+                payload={"text": cleaned, "deep": bool(deep), "voice_mode": True},
+            )
+        )
 
     def stop_speaking(self) -> bool:
         """Stop active TTS playback cleanly and return from speaking to idle."""
@@ -964,6 +979,13 @@ class AssistantRuntime:
                         metadata={"operation": item.kind},
                     )
 
+    def _agent_supports_ephemeral_instruction(self) -> bool:
+        try:
+            sig = inspect.signature(self.agent.send_message)
+            return "ephemeral_instruction" in sig.parameters
+        except (TypeError, ValueError):
+            return False
+
     def _execute_work_item(self, item: _WorkItem) -> None:
         kind = item.kind
 
@@ -971,13 +993,27 @@ class AssistantRuntime:
             self._set_state(RuntimeState.THINKING)
             text = str(item.payload["text"])
             deep = bool(item.payload.get("deep", False))
-            reply = self.agent.send_message(text, use_deep=deep)
+            voice_mode = bool(item.payload.get("voice_mode", False))
+
+            t0 = time.perf_counter()
+            if voice_mode and self._agent_supports_ephemeral_instruction():
+                reply = self.agent.send_message(
+                    text,
+                    use_deep=deep,
+                    ephemeral_instruction=VOICE_EAR_MODE_INSTRUCTION,
+                )
+            else:
+                reply = self.agent.send_message(text, use_deep=deep)
+            agent_ms = int((time.perf_counter() - t0) * 1000)
+
             self._sync_taint_event()
             self._emit(
                 RuntimeEventType.ASSISTANT_MESSAGE,
                 text=reply,
                 metadata={
                     "deep": deep,
+                    "voice_mode": voice_mode,
+                    "agent_ms": agent_ms,
                     "model": self.agent.deep_model if deep else self.agent.model,
                 },
             )

@@ -215,3 +215,93 @@ def analyze_pcm16_frame(
         mid=_compress_energy(math.sqrt(mid_sq), gain=4.4),
         high=_compress_energy(math.sqrt(high_sq), gain=5.0),
     )
+
+
+def adapt_pcm16_buffer(
+    audio: AudioBuffer,
+    *,
+    target_sample_rate: int,
+    target_channels: int = 1,
+) -> AudioBuffer:
+    """Resample/channel-adapt signed 16-bit LE PCM strictly in RAM when hardware format differs."""
+    if not audio.pcm_bytes or audio.sample_width != 2:
+        return audio
+    if audio.sample_rate == target_sample_rate and audio.channels == target_channels:
+        return audio
+    if audio.sample_rate <= 0 or target_sample_rate <= 0:
+        return audio
+
+    usable_len = len(audio.pcm_bytes) - (len(audio.pcm_bytes) % (2 * max(1, audio.channels)))
+    if usable_len <= 0:
+        return AudioBuffer(
+            pcm_bytes=b"",
+            sample_rate=target_sample_rate,
+            channels=target_channels,
+            sample_width=2,
+        )
+
+    src_samples = array.array("h")
+    src_samples.frombytes(audio.pcm_bytes[:usable_len])
+    if sys.byteorder != "little":
+        src_samples.byteswap()
+
+    # Downmix to mono if needed before rate conversion
+    if audio.channels == 1:
+        mono = src_samples
+    else:
+        frame_count = len(src_samples) // audio.channels
+        mono = array.array(
+            "h",
+            (
+                int(
+                    sum(src_samples[i * audio.channels + ch] for ch in range(audio.channels))
+                    / audio.channels
+                )
+                for i in range(frame_count)
+            ),
+        )
+
+    src_len = len(mono)
+    if src_len == 0:
+        return AudioBuffer(
+            pcm_bytes=b"",
+            sample_rate=target_sample_rate,
+            channels=target_channels,
+            sample_width=2,
+        )
+
+    if audio.sample_rate == target_sample_rate:
+        resampled = mono
+    else:
+        ratio = audio.sample_rate / float(target_sample_rate)
+        dst_len = max(1, int(round(src_len * (target_sample_rate / float(audio.sample_rate)))))
+        last_idx = src_len - 1
+        out_mono = array.array("h", [0]) * dst_len
+        for idx in range(dst_len):
+            src_pos = idx * ratio
+            i0 = int(src_pos)
+            if i0 >= last_idx:
+                out_mono[idx] = mono[last_idx]
+            else:
+                frac = src_pos - i0
+                val = mono[i0] + (mono[i0 + 1] - mono[i0]) * frac
+                out_mono[idx] = int(max(-32768, min(32767, round(val))))
+        resampled = out_mono
+
+    if target_channels == 1:
+        final_arr = resampled
+    else:
+        final_arr = array.array("h", [0]) * (len(resampled) * target_channels)
+        for ch in range(target_channels):
+            final_arr[ch::target_channels] = resampled
+
+    if sys.byteorder != "little":
+        final_arr.byteswap()
+
+    return AudioBuffer(
+        pcm_bytes=final_arr.tobytes(),
+        sample_rate=target_sample_rate,
+        channels=target_channels,
+        sample_width=2,
+    )
+

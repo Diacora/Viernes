@@ -1028,7 +1028,13 @@ class ViernesAgent:
             ),
         }
 
-    def send_message(self, user_text: str, *, use_deep: bool = False) -> str:
+    def send_message(
+        self,
+        user_text: str,
+        *,
+        use_deep: bool = False,
+        ephemeral_instruction: str | None = None,
+    ) -> str:
         """Send a user turn to Gemini and process any tool calls through ViernesRunner.
 
         Context routing policy (Level 1 manual routing):
@@ -1046,6 +1052,10 @@ class ViernesAgent:
         active_model = self.deep_model if use_deep else self.model
         turn_previous_id: str | None = None if use_deep else self._previous_interaction_id
         turn_system_instruction = self._build_turn_system_instruction(cleaned)
+        if ephemeral_instruction and ephemeral_instruction.strip():
+            turn_system_instruction = (
+                f"{turn_system_instruction}\n\n{ephemeral_instruction.strip()}"
+            )
         current_input: Any = cleaned
 
         for _ in range(self.max_tool_rounds):

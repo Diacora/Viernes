@@ -9,7 +9,7 @@ from src.voice.interfaces import (
     analyze_pcm16_frame,
     clamp_unit,
 )
-from src.voice.sanitizer import DEFAULT_MAX_SPEECH_CHARS, sanitize_for_speech
+from src.voice.sanitizer import DEFAULT_MAX_SPEECH_CHARS, chunk_sentences, sanitize_for_speech
 
 __all__ = [
     "AudioBuffer",
@@ -19,6 +19,7 @@ __all__ = [
     "SpeechPlaybackEvent",
     "TTSProvider",
     "analyze_pcm16_frame",
+    "chunk_sentences",
     "clamp_unit",
     "sanitize_for_speech",
 ]

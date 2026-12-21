@@ -1177,7 +1177,12 @@ class DesktopController(QObject):
         # Spoken feedback (strictly sanitized; never reads OTPs or secrets; respects Mute)
         if self.voice_controller is not None:
             if event.event_type is RuntimeEventType.ASSISTANT_MESSAGE and event.text:
-                self.voice_controller.speak(event.text)
+                raw_agent_ms = event.metadata.get("agent_ms")
+                agent_ms = int(raw_agent_ms) if isinstance(raw_agent_ms, (int, float)) else None
+                try:
+                    self.voice_controller.speak(event.text, agent_ms=agent_ms)
+                except TypeError:
+                    self.voice_controller.speak(event.text)
             elif event.event_type is RuntimeEventType.APPROVAL_REQUESTED:
                 spoken_cue = event.metadata.get("spoken_notice")
                 if isinstance(spoken_cue, str) and spoken_cue.strip():
