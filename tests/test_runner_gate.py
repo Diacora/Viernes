@@ -115,7 +115,26 @@ def test_safe_action_executes_without_challenge(tmp_path: Path) -> None:
 def test_high_impact_policy_forces_challenge_and_never_exposes_code_in_result(
     tmp_path: Path,
 ) -> None:
-    runner, spy_engine, _, _, delivered, _ = _build_runner(tmp_path)
+    policy = load_policies().approval
+    base_config = load_openjarvis_config()
+    custom_config = OpenJarvisConfig(
+        repository=base_config.repository,
+        pinned_ref=base_config.pinned_ref,
+        high_impact_tools=["shell_exec", "gmail_send", "github_repo_delete", "browser_submit"],
+        sandbox_dir=base_config.sandbox_dir,
+    )
+    audit_logger = AuditLogger(log_path=tmp_path / "audit.jsonl")
+    verifier = ApprovalVerifier(policy=policy, audit_logger=audit_logger, clock=FakeClock())
+    spy_engine = SpyEngine()
+    delivered: dict[str, str] = {}
+    runner = ViernesRunner(
+        verifier=verifier,
+        audit_logger=audit_logger,
+        config=custom_config,
+        engine=spy_engine,
+        challenge_notifier=lambda req, code: delivered.__setitem__(req.id, code),
+        sandbox_dir=tmp_path / ".sandbox",
+    )
 
     assert "simulated_code" not in ExecutionResult.model_fields
     assert "plain_code" not in ExecutionResult.model_fields
@@ -316,20 +335,7 @@ def test_high_impact_fails_closed_without_challenge_notifier(tmp_path: Path) -> 
 
 def test_openjarvis_config_multidomain_tools_pin_policy_and_hook(tmp_path: Path) -> None:
     config = load_openjarvis_config()
-    expected_high_impact = {
-        "shell_exec",
-        "write_outside_sandbox",
-        "external_send",
-        "gmail_send",
-        "gmail_delete",
-        "calendar_write",
-        "github_repo_create",
-        "github_repo_delete",
-        "gui_click",
-        "gui_type",
-        "browser_submit",
-    }
-    assert expected_high_impact.issubset(set(config.high_impact_tools))
+    assert config.high_impact_tools == ["shell_exec"]
     assert "browser_open_url" not in config.high_impact_tools
     assert "screen_capture_local" not in config.high_impact_tools
     assert config.is_pinned_to_concrete_ref() is False

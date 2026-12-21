@@ -27,8 +27,9 @@ READ_WRITE_SCOPES: tuple[str, ...] = (
 )
 
 WORKSPACE_READ_TOOLS = frozenset({"gmail_search", "gmail_read", "calendar_list_events"})
+WORKSPACE_DRAFT_TOOLS = frozenset({"gmail_draft"})
 WORKSPACE_WRITE_TOOLS = frozenset({"gmail_send", "gmail_delete", "calendar_write"})
-WORKSPACE_SUPPORTED_TOOLS = WORKSPACE_READ_TOOLS | WORKSPACE_WRITE_TOOLS
+WORKSPACE_SUPPORTED_TOOLS = WORKSPACE_READ_TOOLS | WORKSPACE_DRAFT_TOOLS | WORKSPACE_WRITE_TOOLS
 
 DEFAULT_MAX_BODY_CHARS = 6000
 DEFAULT_MAX_DESCRIPTION_CHARS = 1000
@@ -462,6 +463,18 @@ class GoogleWorkspaceEngine:
                 max_results=raw_limit,
             )
 
+        if tool_call.name == "gmail_draft":
+            raw_to = tool_call.args.get("to")
+            raw_subject = tool_call.args.get("subject")
+            raw_body = tool_call.args.get("body")
+            if not isinstance(raw_to, str):
+                raise ValueError("gmail_draft requires a string 'to' argument.")
+            if not isinstance(raw_subject, str):
+                raise ValueError("gmail_draft requires a string 'subject' argument.")
+            if not isinstance(raw_body, str):
+                raise ValueError("gmail_draft requires a string 'body' argument.")
+            return self.gmail_draft(raw_to, raw_subject, raw_body)
+
         if tool_call.name == "gmail_send":
             raw_to = tool_call.args.get("to")
             raw_subject = tool_call.args.get("subject")
@@ -691,6 +704,45 @@ class GoogleWorkspaceEngine:
             "local_offset": now_local.strftime("%z"),
             "count": len(events),
             "events": events,
+        }
+
+    def gmail_draft(self, to: str, subject: str, body: str) -> dict[str, Any]:
+        """Create a Gmail draft via users.drafts.create without sending any email."""
+        self._ensure_write_allowed("gmail_draft")
+        valid_to = _validate_email_address(to, "to")
+        valid_subject = _validate_no_header_injection(subject, "subject")
+        if not body.strip():
+            raise ValueError("gmail_draft requires a non-empty 'body'.")
+
+        msg = EmailMessage()
+        msg["To"] = valid_to
+        msg["Subject"] = valid_subject
+        msg.set_content(body)
+        encoded_raw = base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
+
+        try:
+            service = self._get_gmail_service()
+            created = (
+                service.users()
+                .drafts()
+                .create(userId="me", body={"message": {"raw": encoded_raw}})
+                .execute()
+            )
+        except (ValueError, PermissionError):
+            raise
+        except Exception as exc:
+            raise _wrap_workspace_exception(exc, "gmail_draft") from exc
+
+        message_meta = created.get("message") if isinstance(created.get("message"), dict) else {}
+        return {
+            "engine": self.engine_name,
+            "tool": "gmail_draft",
+            "drafted": True,
+            "sent": False,
+            "draft_id": str(created.get("id", "")),
+            "message_id": str(message_meta.get("id", "")),
+            "to": valid_to,
+            "subject": valid_subject,
         }
 
     def gmail_send(self, to: str, subject: str, body: str) -> dict[str, Any]:

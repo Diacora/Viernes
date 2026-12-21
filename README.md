@@ -30,9 +30,13 @@ Incluido:
   - Pruebas offline determinísticas (`tests/test_memory_store.py`).
 - **Sprint 5A**:
   - Adaptador aislado `GoogleWorkspaceEngine` (`src/adapters/google_workspace_engine.py`) y enrutador `CompositeEngine` (`src/adapters/composite_engine.py`) sin modificar `ViernesRunner` ni inflar `local_engine.py`.
-  - 6 herramientas de Google Workspace: lectura de bajo impacto (`gmail_search`, `gmail_read`, `calendar_list_events`) y escritura/papelera de alto impacto (`gmail_send`, `gmail_delete` usando `users.messages.trash` — nunca borrado permanente — y `calendar_write`), todas sujetas a `WORKSPACE_READ_ONLY` como defensa en profundidad.
-  - Defensa anti-prompt-injection: datos externos envueltos en `<external_untrusted_data nonce="...">...</external_untrusted_data>` con escape insensible a mayúsculas, y *taint tracking* persistente por sesión (hasta `/reset`) que eleva `memory_save` y `browser_open_url` a alto impacto (OTP obligatorio) tras leer datos externos.
-  - Degradación limpia en `chat_cli.py` cuando `WORKSPACE_ENABLED=false` o falta el archivo OAuth, y banner crudo completo para `gmail_send`, `gmail_delete`, `calendar_write`, `browser_open_url` y `memory_save`.
+  - 7 herramientas de Google Workspace: lectura directa (`gmail_search`, `gmail_read`, `calendar_list_events`), borrador seguro (`gmail_draft` vía `users.drafts.create` sin enviar), y acciones con efecto (`gmail_send`, `gmail_delete` vía `users.messages.trash` — nunca borrado permanente — y `calendar_write`), todas sujetas a `WORKSPACE_READ_ONLY` como defensa en profundidad.
+  - Política de fricción en **3 niveles** para uso local diario:
+    1. **Directo**: lecturas, `gmail_draft`, recordatorios locales en sesión limpia y `calendar_write` sin invitados en sesión limpia.
+    2. **Confirmación rápida local `[s/N]`** (o modo voz con frase explícita y `stt_confidence >= 0.85` para `gmail_send`, sugiriendo `gmail_draft` si falla): `gmail_send`, `gmail_delete`, `calendar_write` con invitados o tras datos externos, y escrituras locales (`memory_save`, `browser_open_url`, recordatorios) cuando la sesión quedó *tainted*.
+    3. **OTP fuerte fuera de banda** (`ViernesRunner` + `ApprovalVerifier`): reservado en `config/openjarvis.yaml` únicamente para `shell_exec`.
+  - Defensa anti-prompt-injection: datos externos envueltos en `<external_untrusted_data nonce="...">...</external_untrusted_data>` con escape insensible a mayúsculas, y *taint tracking* persistente por sesión (hasta `/reset`).
+  - Degradación limpia en `chat_cli.py` cuando `WORKSPACE_ENABLED=false` o falta el archivo OAuth, y banner crudo completo reutilizado en `[s/N]` y OTP.
   - Política de privacidad en [PRIVACY.md](PRIVACY.md) y pruebas offline en `tests/test_google_workspace.py`.
 
 Fuera de alcance por ahora:

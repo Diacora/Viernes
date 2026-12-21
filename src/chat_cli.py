@@ -56,14 +56,31 @@ def parse_cli_input(raw_text: str) -> tuple[str, str]:
     return "chat", stripped
 
 
-def format_approval_banner(tool_call: ToolCall, request: ApprovalRequest) -> str:
-    """Format exact tool name and full raw arguments before requesting an OTP."""
+def parse_local_confirm_answer(raw_text: str) -> bool:
+    """Approve local [s/N] confirmation ONLY when the user explicitly enters 's'."""
+    return raw_text.strip().lower() == "s"
+
+
+def format_approval_banner(
+    tool_call: ToolCall,
+    request: ApprovalRequest | None = None,
+    *,
+    reason: str | None = None,
+) -> str:
+    """Format exact tool name and full raw arguments for OTP or local [s/N] confirmation."""
     raw_args_json = json.dumps(tool_call.args, ensure_ascii=False, indent=2)
+    header = (
+        "[SOLICITUD DE APROBACIÓN — ACCIÓN DE ALTO IMPACTO]"
+        if request is not None
+        else "[CONFIRMACIÓN RÁPIDA LOCAL — REVISAR ANTES DE EJECUTAR]"
+    )
     lines = [
         "",
-        "[SOLICITUD DE APROBACIÓN — ACCIÓN DE ALTO IMPACTO]",
+        header,
         f"  Herramienta : {tool_call.name}",
     ]
+    if reason:
+        lines.append(f"  Motivo      : {reason}")
     if tool_call.name == "shell_exec" and "command" in tool_call.args:
         lines.append(f"  Comando     : {tool_call.args['command']}")
     elif tool_call.name == "gmail_send":
@@ -84,21 +101,23 @@ def format_approval_banner(tool_call: ToolCall, request: ApprovalRequest) -> str
         )
         lines.append(f"  Descripción : {tool_call.args.get('description', '')}")
     elif tool_call.name == "browser_open_url":
-        lines.append("  Motivo      : elevada a alto impacto tras leer datos externos (anti-exfiltración)")
+        lines.append("  Nota        : sesión con datos externos (anti-exfiltración por URL)")
         lines.append(f"  URL         : {tool_call.args.get('url', '')}")
     elif tool_call.name == "memory_save":
-        lines.append("  Motivo      : elevada a alto impacto tras leer datos externos (anti-envenenamiento)")
+        lines.append("  Nota        : sesión con datos externos (anti-envenenamiento de memoria)")
         lines.append(f"  Categoría   : {tool_call.args.get('category', 'general')}")
         lines.append(f"  Contenido   : {tool_call.args.get('content', '')}")
+    elif tool_call.name in {"reminder_create", "reminder_update", "reminder_delete", "reminder_done"}:
+        lines.append("  Nota        : sesión con datos externos (protección de recordatorios locales)")
 
-    lines.extend(
-        [
-            "  Argumentos crudos:",
-            raw_args_json,
-            f"  request_id  : {request.id}",
-            f"  Expira UTC  : {request.expires_at.isoformat()}",
-        ]
-    )
+    lines.extend(["  Argumentos crudos:", raw_args_json])
+    if request is not None:
+        lines.extend(
+            [
+                f"  request_id  : {request.id}",
+                f"  Expira UTC  : {request.expires_at.isoformat()}",
+            ]
+        )
     return "\n".join(lines)
 
 
@@ -208,7 +227,11 @@ def run_chat_cli() -> None:
                 ]
             )
             include_workspace_tools = True
-            mode_label = "solo lectura" if workspace_read_only else "lectura/escritura con OTP"
+            mode_label = (
+                "solo lectura"
+                if workspace_read_only
+                else "lectura/escritura (confirmación local [s/N])"
+            )
             workspace_status = f"activo ({mode_label}; credenciales: {google_creds_path.name})"
         else:
             workspace_status = (
@@ -263,6 +286,15 @@ def run_chat_cli() -> None:
         entered_code = input("Ingresa el código OTP recibido fuera de banda: ").strip()
         return raw_channel, entered_code, stt_confidence
 
+    def interactive_local_confirm_callback(tool_call: ToolCall, reason: str) -> bool:
+        print(format_approval_banner(tool_call, reason=reason))
+        print()
+        answer = input("¿Confirmar ejecución? [s/N]: ")
+        approved = parse_local_confirm_answer(answer)
+        if not approved:
+            print("Acción cancelada por el usuario.")
+        return approved
+
     runner = ViernesRunner(
         verifier=verifier,
         audit_logger=audit_logger,
@@ -274,6 +306,7 @@ def run_chat_cli() -> None:
         identity=identity,
         runner=runner,
         approval_callback=interactive_approval_callback,
+        local_confirm_callback=interactive_local_confirm_callback,
         memory_store=memory_store,
         include_workspace_tools=include_workspace_tools,
     )

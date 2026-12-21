@@ -2,18 +2,5 @@ repository: "https://github.com/open-jarvis/OpenJarvis"
 pinned_ref: "PLACEHOLDER_PIN_REQUIRED_TAG_OR_COMMIT_SHA"
 sandbox_dir: ".sandbox"
 high_impact_tools:
-  # Sistema / Archivos
+  # Nivel 3 (OTP fuerte fuera de banda vía ViernesRunner + ApprovalVerifier)
   - "shell_exec"
-  - "write_outside_sandbox"
-  # Comunicación / Workspace
-  - "external_send"
-  - "gmail_send"
-  - "gmail_delete"
-  - "calendar_write"
-  # Dev / GitHub
-  - "github_repo_create"
-  - "github_repo_delete"
-  # Escritorio / Navegador (acciones con efecto)
-  - "gui_click"
-  - "gui_type"
-  - "browser_submit"

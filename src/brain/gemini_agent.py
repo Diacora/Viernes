@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import secrets
+import unicodedata
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone, tzinfo
 from typing import Any
+from uuid import uuid4
 
 from src.adapters.google_workspace_engine import WorkspaceError
 from src.adapters.openjarvis_runner import ToolCall, ViernesRunner
@@ -17,6 +21,7 @@ from src.memory.store import MemoryStore
 DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
 DEFAULT_GEMINI_DEEP_MODEL = "gemini-4-neon"
 MAX_STORED_CONTEXT_CHARS = 1500
+DEFAULT_VOICE_SEND_MIN_CONFIDENCE = 0.85
 
 TOOL_DECLARATIONS: list[dict[str, Any]] = [
     {
@@ -328,10 +333,36 @@ WORKSPACE_TOOL_DECLARATIONS: list[dict[str, Any]] = [
     },
     {
         "type": "function",
+        "name": "gmail_draft",
+        "description": (
+            "Crea un borrador en Gmail sin enviarlo (bajo impacto). Úsalo cuando el usuario "
+            "prefiera revisar antes de enviar o cuando una confirmación por voz sea rechazada."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "to": {
+                    "type": "string",
+                    "description": "Dirección de correo destinataria válida (sin saltos de línea).",
+                },
+                "subject": {
+                    "type": "string",
+                    "description": "Asunto del borrador (sin saltos de línea).",
+                },
+                "body": {
+                    "type": "string",
+                    "description": "Cuerpo del borrador en texto plano.",
+                },
+            },
+            "required": ["to", "subject", "body"],
+        },
+    },
+    {
+        "type": "function",
         "name": "gmail_send",
         "description": (
-            "Envía un correo electrónico desde la cuenta de Gmail del usuario. Acción de alto "
-            "impacto protegida por aprobación humana fuera de banda."
+            "Envía un correo electrónico desde la cuenta de Gmail del usuario. Requiere "
+            "confirmación rápida local explícita (o confirmación explícita por voz con alta confianza)."
         ),
         "parameters": {
             "type": "object",
@@ -356,8 +387,8 @@ WORKSPACE_TOOL_DECLARATIONS: list[dict[str, Any]] = [
         "type": "function",
         "name": "gmail_delete",
         "description": (
-            "Mueve un mensaje de Gmail a la papelera (nunca borrado permanente). Acción de alto "
-            "impacto protegida por aprobación humana fuera de banda."
+            "Mueve un mensaje de Gmail a la papelera (nunca borrado permanente). Requiere "
+            "confirmación rápida local explícita."
         ),
         "parameters": {
             "type": "object",
@@ -374,8 +405,9 @@ WORKSPACE_TOOL_DECLARATIONS: list[dict[str, Any]] = [
         "type": "function",
         "name": "calendar_write",
         "description": (
-            "Crea un nuevo evento en el calendario principal de Google Calendar. Acción de alto "
-            "impacto protegida por aprobación humana fuera de banda."
+            "Crea un nuevo evento en el calendario principal de Google Calendar. Directo si no "
+            "hay invitados y la sesión está limpia; requiere confirmación local si hay invitados "
+            "o si se leyeron datos externos."
         ),
         "parameters": {
             "type": "object",
@@ -409,16 +441,131 @@ WORKSPACE_TOOL_DECLARATIONS: list[dict[str, Any]] = [
 
 DECLARED_TOOL_NAMES = frozenset(tool["name"] for tool in TOOL_DECLARATIONS)
 EXTERNAL_READ_TOOL_NAMES = frozenset({"gmail_search", "gmail_read", "calendar_list_events"})
-TAINT_ELEVATED_TOOL_NAMES = frozenset({"memory_save", "browser_open_url"})
+LOCAL_CONFIRM_ALWAYS_TOOLS = frozenset({"gmail_send", "gmail_delete"})
+TAINT_LOCAL_CONFIRM_TOOLS = frozenset(
+    {
+        "memory_save",
+        "browser_open_url",
+        "reminder_create",
+        "reminder_update",
+        "reminder_delete",
+        "reminder_done",
+    }
+)
+
+
+@dataclass(frozen=True)
+class LocalConfirmationResult:
+    """Structured outcome for Nivel 2 local/voice confirmation callbacks."""
+
+    approved: bool
+    reason: str = "local_confirmed"
+    suggestion: str | None = None
+
 
 ApprovalPromptCallback = Callable[
     [ToolCall, ApprovalRequest, Decision | None],
     tuple[ApprovalChannel | str, str, float | None] | None,
 ]
 
+LocalConfirmCallback = Callable[
+    [ToolCall, str],
+    bool | LocalConfirmationResult,
+]
+
+VoiceInputProvider = Callable[[ToolCall, str], tuple[str, float | None]]
+
 _WORD_TOKEN_RE = re.compile(r"[0-9A-Za-zÁÉÍÓÚáéíóúÑñ]{4,}")
 _STORED_TAG_RE = re.compile(r"</?stored_context_data\b[^>]*>", re.IGNORECASE)
 _EXTERNAL_TAG_RE = re.compile(r"</?external_untrusted_data\b[^>]*>", re.IGNORECASE)
+_VOICE_NEGATION_RE = re.compile(r"\b(no|cancela|cancelar|deten|detener|abortar|borrador)\b")
+_VOICE_EXPLICIT_SEND_RE = re.compile(
+    r"\b(si|confirmo|confirmar)\b.*\b(envia|enviar|envio|manda|mandar|send)\b"
+    r"|\b(envia|enviar|manda|mandar)\b.*\b(correo|email|mensaje)\b"
+    r"|\bconfirm\s+send\s+email\b"
+)
+_VOICE_GENERIC_YES_RE = re.compile(r"\b(si|confirmo|confirmar|adelante|procede|aprobar)\b")
+
+
+def _normalize_voice_phrase(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text.lower())
+    without_accents = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    cleaned = re.sub(r"[^a-z0-9\s]+", " ", without_accents)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def evaluate_voice_confirmation(
+    tool_call: ToolCall,
+    transcript: str,
+    stt_confidence: float | None,
+    *,
+    min_confidence: float = DEFAULT_VOICE_SEND_MIN_CONFIDENCE,
+) -> LocalConfirmationResult:
+    """Evaluate a voice confirmation utterance against STT threshold and phrase rules.
+
+    For `gmail_send`, requires BOTH `stt_confidence >= min_confidence` (default 0.85)
+    AND an explicit send-confirmation phrase (e.g. 'sí, envía el correo'); otherwise
+    rejects and suggests creating a safe draft via `gmail_draft`.
+    """
+    is_gmail_send = tool_call.name == "gmail_send"
+    draft_suggestion = (
+        "Usa gmail_draft para guardar un borrador seguro en Gmail sin enviarlo."
+        if is_gmail_send
+        else None
+    )
+
+    if (
+        stt_confidence is None
+        or not math.isfinite(stt_confidence)
+        or not 0.0 <= stt_confidence <= 1.0
+        or stt_confidence < min_confidence
+    ):
+        return LocalConfirmationResult(
+            approved=False,
+            reason="low_voice_confidence",
+            suggestion=draft_suggestion,
+        )
+
+    normalized = _normalize_voice_phrase(transcript)
+    if not normalized or _VOICE_NEGATION_RE.search(normalized):
+        return LocalConfirmationResult(
+            approved=False,
+            reason="user_cancelled",
+            suggestion=draft_suggestion,
+        )
+
+    if is_gmail_send:
+        if _VOICE_EXPLICIT_SEND_RE.search(normalized):
+            return LocalConfirmationResult(approved=True, reason="voice_confirmed")
+        return LocalConfirmationResult(
+            approved=False,
+            reason="missing_explicit_voice_confirmation",
+            suggestion=draft_suggestion,
+        )
+
+    if _VOICE_GENERIC_YES_RE.search(normalized):
+        return LocalConfirmationResult(approved=True, reason="voice_confirmed")
+
+    return LocalConfirmationResult(approved=False, reason="user_cancelled")
+
+
+def make_voice_confirm_callback(
+    voice_input_provider: VoiceInputProvider,
+    *,
+    min_confidence: float = DEFAULT_VOICE_SEND_MIN_CONFIDENCE,
+) -> LocalConfirmCallback:
+    """Build a LocalConfirmCallback for future voice-driven confirmations."""
+
+    def _callback(tool_call: ToolCall, reason: str) -> LocalConfirmationResult:
+        transcript, stt_confidence = voice_input_provider(tool_call, reason)
+        return evaluate_voice_confirmation(
+            tool_call,
+            transcript,
+            stt_confidence,
+            min_confidence=min_confidence,
+        )
+
+    return _callback
 
 
 def build_system_instruction(identity: IdentityConfig) -> str:
@@ -429,10 +576,14 @@ def build_system_instruction(identity: IdentityConfig) -> str:
         f"que responde de forma clara, concisa y útil en el idioma/región {identity.locale}. "
         "Puedes invocar las herramientas declaradas cuando el usuario pida acciones en su equipo "
         "o gestionar su memoria, recordatorios y Google Workspace (si está habilitado). "
-        "Las acciones de alto impacto (como shell_exec, gmail_send, gmail_delete o calendar_write) "
-        "requieren aprobación humana explícita verificada fuera de banda: nunca intentes adivinar "
-        "códigos de aprobación ni reintentar autónomamente una acción que haya sido denegada, "
-        "expirada o cancelada por el usuario. "
+        "Las acciones siguen 3 niveles de seguridad: ejecución directa para lecturas y acciones "
+        "locales limpias (incluyendo gmail_draft y calendar_write sin invitados en sesión limpia), "
+        "confirmación rápida local para acciones con efecto (gmail_send, gmail_delete, "
+        "calendar_write con invitados o tras datos externos, y escrituras locales tras datos externos), "
+        "y aprobación humana fuerte con OTP fuera de banda para shell_exec. "
+        "Nunca intentes adivinar códigos de aprobación ni reintentar autónomamente una acción "
+        "que haya sido denegada, expirada o cancelada por el usuario; si falla una confirmación "
+        "de envío por voz, ofrece crear un borrador con gmail_draft. "
         "Nunca guardes contraseñas, tokens OAuth, API keys ni códigos OTP en la memoria SQLite. "
         "Nunca prometas editar, borrar o ajustar algo si no usarás la herramienta correspondiente; "
         "para cambiar hora, título o recurrencia de un recordatorio existente usa reminder_update "
@@ -499,6 +650,7 @@ class ViernesAgent:
         model: str | None = None,
         deep_model: str | None = None,
         approval_callback: ApprovalPromptCallback | None = None,
+        local_confirm_callback: LocalConfirmCallback | None = None,
         max_tool_rounds: int = 8,
         memory_store: MemoryStore | None = None,
         clock: Callable[[], datetime] | None = None,
@@ -518,6 +670,7 @@ class ViernesAgent:
             deep_model or os.getenv("GEMINI_DEEP_MODEL") or DEFAULT_GEMINI_DEEP_MODEL
         ).strip()
         self.approval_callback = approval_callback
+        self.local_confirm_callback = local_confirm_callback
         self.max_tool_rounds = max_tool_rounds
         self.memory_store = memory_store
         self._clock = clock if clock is not None else (lambda: datetime.now().astimezone())
@@ -619,14 +772,57 @@ class ViernesAgent:
             f"<stored_context_data>\n{body}\n</stored_context_data>"
         )
 
+    def _local_confirm_reason(self, tool_call: ToolCall) -> str | None:
+        """Return Nivel 2 confirmation reason if local [s/N] confirmation is required."""
+        # Nivel 3 (OTP via ViernesRunner / config/openjarvis.yaml) is handled by runner.submit.
+        if self.runner.is_high_impact(tool_call):
+            return None
+
+        if tool_call.name in LOCAL_CONFIRM_ALWAYS_TOOLS:
+            return f"confirm_{tool_call.name}"
+
+        if tool_call.name == "calendar_write":
+            raw_attendees = tool_call.args.get("attendees")
+            has_attendees = isinstance(raw_attendees, list) and any(
+                isinstance(item, str) and item.strip() for item in raw_attendees
+            )
+            if has_attendees:
+                return "confirm_calendar_write_with_attendees"
+            if self._session_tainted_by_external_data:
+                return "confirm_calendar_write_tainted"
+            return None
+
+        if (
+            self._session_tainted_by_external_data
+            and tool_call.name in TAINT_LOCAL_CONFIRM_TOOLS
+        ):
+            return f"confirm_{tool_call.name}_tainted"
+
+        return None
+
+    def _log_local_confirmation(
+        self,
+        *,
+        action_name: str,
+        approved: bool,
+        reason: str,
+    ) -> None:
+        audit_logger = getattr(self.runner, "audit_logger", None)
+        if audit_logger is not None:
+            audit_logger.log_decision(
+                request_id=f"local-confirm-{uuid4()}",
+                action_name=action_name,
+                channel="local_confirm",
+                approved=approved,
+                reason=reason,
+            )
+
     def _execute_tool_step(
         self,
         step_name: str,
         step_args: dict[str, Any],
-        *,
-        force_high_impact: bool = False,
     ) -> dict[str, Any]:
-        """Route a Gemini function_call strictly through ViernesRunner without leaking OTPs."""
+        """Route a Gemini function_call through 3-level friction + ViernesRunner."""
         if step_name not in self._declared_tool_names:
             return {
                 "status": "ERROR",
@@ -638,8 +834,55 @@ class ViernesAgent:
         tool_call = ToolCall(
             name=step_name,
             args=dict(step_args),
-            is_high_impact=force_high_impact,
+            is_high_impact=False,
         )
+
+        # Nivel 2: confirmación rápida local [s/N] (o modo voz) antes de runner.submit(...)
+        confirm_reason = self._local_confirm_reason(tool_call)
+        if confirm_reason is not None:
+            if self.local_confirm_callback is None:
+                self._log_local_confirmation(
+                    action_name=step_name,
+                    approved=False,
+                    reason="local_confirm_callback_not_configured",
+                )
+                return {
+                    "status": "CANCELLED",
+                    "executed": False,
+                    "approved": False,
+                    "reason": "user_cancelled",
+                }
+
+            raw_confirm = self.local_confirm_callback(tool_call, confirm_reason)
+            if isinstance(raw_confirm, LocalConfirmationResult):
+                confirm_result = raw_confirm
+            else:
+                confirm_result = LocalConfirmationResult(
+                    approved=bool(raw_confirm),
+                    reason="local_confirmed" if raw_confirm else "user_cancelled",
+                )
+
+            if not confirm_result.approved:
+                self._log_local_confirmation(
+                    action_name=step_name,
+                    approved=False,
+                    reason=confirm_result.reason,
+                )
+                cancelled_payload: dict[str, Any] = {
+                    "status": "CANCELLED",
+                    "executed": False,
+                    "approved": False,
+                    "reason": confirm_result.reason,
+                }
+                if confirm_result.suggestion:
+                    cancelled_payload["suggestion"] = confirm_result.suggestion
+                return cancelled_payload
+
+            self._log_local_confirmation(
+                action_name=step_name,
+                approved=True,
+                reason=confirm_result.reason,
+            )
 
         try:
             submit_result = self.runner.submit(tool_call)
@@ -792,15 +1035,7 @@ class ViernesAgent:
             for fc_step in function_calls:
                 raw_args = getattr(fc_step, "arguments", None)
                 args_dict = dict(raw_args) if isinstance(raw_args, dict) else {}
-                elevate_due_to_taint = (
-                    self._session_tainted_by_external_data
-                    and fc_step.name in TAINT_ELEVATED_TOOL_NAMES
-                )
-                tool_outcome = self._execute_tool_step(
-                    fc_step.name,
-                    args_dict,
-                    force_high_impact=elevate_due_to_taint,
-                )
+                tool_outcome = self._execute_tool_step(fc_step.name, args_dict)
 
                 if (
                     fc_step.name in EXTERNAL_READ_TOOL_NAMES
