@@ -1,6 +1,6 @@
-# Viernes (Sprints 1–5B)
+# Viernes (Sprints 1–6A)
 
-Asistente personal local-first en Python con arquitectura modular, cerebro conversacional Gemini (`google-genai`), memoria persistente local en SQLite, integración opcional de Google Workspace (Gmail + Calendar), brief diario híbrido `/brief` bajo modelo **BYO (*Bring Your Own Credentials*)** y compuerta de aprobación **human-in-the-loop**.
+Asistente personal local-first en Python con arquitectura modular, cerebro conversacional Gemini (`google-genai`), memoria persistente local en SQLite, integración opcional de Google Workspace (Gmail + Calendar), brief diario híbrido `/brief` bajo modelo **BYO (*Bring Your Own Credentials*)**, runtime desacoplado en memoria con interfaz flotante opcional en PySide6 y compuerta de aprobación **human-in-the-loop**.
 
 Política de privacidad para consentimiento OAuth: [PRIVACY.md](PRIVACY.md).
 
@@ -42,6 +42,10 @@ Incluido:
   - Comando `/brief` de solo lectura con rúbrica de prioridades híbrida BYO (`config/priorities.example.yaml` versionado; `config/priorities.yaml` ignorado en `.gitignore` con fallback automático al ejemplo).
   - Esquema Pydantic reutilizable `BriefReport` y motor `BriefEngine` en `src/core/brief.py` (listo para futura GUI en Sprint 6A): recordatorios vencidos y próximos de SQLite, agenda hoy/mañana/próximos dentro de la ventana móvil `lookahead_hours` (72 h por defecto) en zona horaria explícita (`zoneinfo` + `tzdata`), clasificación determinista (`urgent` > `actionable` / ruido promovido por evento próximo > `noise`), presupuesto estricto `budget.max_full_reads`, detección matemática de conflictos horarios (`conflicts`), compactado de eventos repetidos en terminal y síntesis acotada con `gemini-4-hydrogen` (nunca `gemini-4-neon`).
   - Al ejecutar `/brief`, la sesión queda marcada como `tainted` hasta `/reset` sin ejecutar escrituras ni envíos automáticamente; pruebas offline en `tests/test_brief.py`.
+- **Sprint 6A**:
+  - Controlador desacoplado en memoria `AssistantRuntime` (`src/core/runtime.py`, hilo trabajador serial sin servidor HTTP) con estados `RuntimeState`, metadatos seguros `ApprovalPrompt` (nunca OTP en texto plano), eventos thread-safe `RuntimeEvent` y puentes fail-closed (`threading.Event`) para Nivel 2 y Nivel 3 (`shell_exec`).
+  - Interfaz flotante opcional en PySide6 (`src/ui/desktop_app.py`, `src/ui/brief_view.py`, `src/ui/hotkey.py`): burbuja flotante arrastrable pintada con `QPainter`, tarjeta expandible con renderizado estrictamente en texto plano anti-spoofing (Chat, `BriefReport` estructurado, badge `tainted`, `/deep` de un turno, paneles Nivel 2 y Nivel 3 con `EchoMode.Password` autolimpiable), bandeja del sistema (`QSystemTrayIcon`) y atajo global Windows `Ctrl+Alt+V` vía Win32 `RegisterHotKey` con degradación limpia.
+  - Dependencia opcional `[project.optional-dependencies] gui = ["PySide6>=6.12.1"]` en `pyproject.toml` y pruebas offline en `tests/test_runtime.py` y `tests/test_desktop_ui.py`.
 
 Fuera de alcance por ahora:
 - Telefonía real (Twilio / SIP).
@@ -63,6 +67,11 @@ src/
   config_loader.py         # Carga y validación YAML con Pydantic v2
   core/
     brief.py               # BriefReport, BriefEngine híbrido y formateador /brief
+    runtime.py             # AssistantRuntime desacoplado en memoria (hilo serial, puentes fail-closed)
+  ui/
+    desktop_app.py         # Burbuja flotante PySide6, tarjeta expandible y bandeja del sistema
+    brief_view.py          # Render estructurado de BriefReport en texto plano estricto
+    hotkey.py              # Atajo global Win32 RegisterHotKey (Ctrl+Alt+V) con degradación limpia
   adapters/
     openjarvis_runner.py     # ViernesRunner, motor sandbox y hook OpenJarvis aislado
     local_engine.py          # LocalDesktopEngine (navegador, captura mss, shell_exec, memoria)
@@ -88,7 +97,9 @@ tests/
   test_memory_store.py      # Pruebas offline de SQLite, zona horaria, perfil y memoria
   test_google_workspace.py  # Pruebas offline de Gmail, Calendar, OAuth, Composite y taint
   test_brief.py             # Pruebas offline de /brief, rúbrica híbrida, conflictos y budget
-pyproject.toml           # Configuración mínima de pytest (pythonpath = ["."])
+  test_runtime.py           # Pruebas offline del runtime serial, Nivel 2/3 y fail-closed
+  test_desktop_ui.py        # Pruebas offline PySide6 (offscreen), anti-spoofing, OTP y hotkey
+pyproject.toml           # Dependencias base, extra opcional [gui] y configuración de pytest
 ```
 
 ## Requisitos e instalación
@@ -101,6 +112,10 @@ python -m venv .venv
 pip install pydantic PyYAML pytest google-genai python-dotenv mss google-api-python-client google-auth-oauthlib google-auth-httplib2 tzdata
 Copy-Item .env.example .env
 # Edita .env y coloca tu GEMINI_API_KEY real (.env está ignorado en .gitignore)
+
+# Opcional (Sprint 6A): interfaz flotante de escritorio con PySide6
+pip install -e ".[gui]"
+# (o directamente: pip install --only-binary=:all: PySide6)
 ```
 
 ## Configuración opcional de Google Workspace (Sprint 5A — modelo BYO)
@@ -134,12 +149,17 @@ Cada usuario debe crear su **propio proyecto en Google Cloud** (nunca compartas 
   3. Antes de solicitar el OTP, `chat_cli.py` imprime el **comando crudo completo sin abreviar ni parafrasear** para inspección humana obligatoria.
   4. Todo intento y decisión queda registrado en `logs/audit.jsonl`.
 
-## Cómo ejecutar las CLIs
+## Cómo ejecutar las CLIs y la interfaz flotante
 
 Desde la raíz del proyecto:
 
 ```powershell
-# CLI conversacional con Gemini + herramientas reales (Sprint 3)
+# Interfaz flotante de escritorio (Sprint 6A: burbuja + tarjeta + bandeja + Ctrl+Alt+V)
+.\.venv\Scripts\python.exe -m src.ui.desktop_app
+# Opcional: iniciar directo en bandeja sin mostrar la burbuja flotante
+.\.venv\Scripts\python.exe -m src.ui.desktop_app --hidden
+
+# CLI conversacional con Gemini + herramientas reales (Sprint 3–5B)
 python -m src.chat_cli
 
 # Demo end-to-end del runner (Sprint 2: acción segura + crítica + verificación JSONL)
@@ -148,6 +168,8 @@ python -m src.runner_demo
 # CLI de compuerta de aprobación (Sprint 1)
 python -m src.main
 ```
+
+En la interfaz flotante (`src.ui.desktop_app`), haz clic en la burbuja o pulsa `Ctrl+Alt+V` para abrir/cerrar la tarjeta; puedes controlar la burbuja con `/bubble [on|off]` o iniciar oculto con `--hidden` (`--no-bubble`), y el menú de bandeja permite Mostrar/Ocultar, Mostrar/Ocultar burbuja, Ejecutar Brief, Reset sesión y Salir limpiamente. Para `shell_exec` (Nivel 3), el código OTP se imprime únicamente fuera de banda en la terminal/stderr y nunca se muestra dentro de la tarjeta ni entra al historial del modelo.
 
 En `src.chat_cli` puedes usar `/brief` para generar tu resumen diario priorizado (solo lectura; marca la sesión como *tainted* hasta `/reset`), `/deep <mensaje>` para activar `GEMINI_DEEP_MODEL` (`gemini-4-neon`) únicamente en ese turno aislado sin arrastrar el historial normal, `/done <id>` para completar un recordatorio, `/del <id>` para eliminar un recordatorio permanentemente, `/forget <id>` para borrar un recuerdo, `/reset` para reiniciar el contexto (y limpiar el *taint tracking* de sesión) y `/exit` para salir. Para personalizar tu rúbrica de `/brief`, copia `config/priorities.example.yaml` a `config/priorities.yaml` (ignorado en `.gitignore`). Opcionalmente configura `BROWSER_PATH` y `BROWSER_PROFILE` en `.env` para abrir URLs en un navegador/perfil concreto (p. ej. Brave). Todas las CLIs leen la identidad exclusivamente desde `config/identity.yaml` y registran cada evento en `logs/audit.jsonl`. Consulta [docs/openjarvis_pin.md](docs/openjarvis_pin.md) para el procedimiento de fijación de `open-jarvis/OpenJarvis`.
 
